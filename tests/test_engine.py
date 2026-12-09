@@ -273,3 +273,19 @@ def test_engine_uses_supplied_poses(cfg, root, openvins, tmp_path, monkeypatch):
     first = engine.vision.tasks[0]
     np.testing.assert_allclose(first['camera_poses'][:, 0, 3], 3. * np.asarray(first['times']), atol=1e-9)
     assert status(engine)['reference_poses'] is True
+
+
+def test_engine_writes_valid_manifest_when_multi_agent_meta_is_given(cfg, root, openvins, tmp_path, monkeypatch):
+    from accord.artifacts import read_manifest
+    monkeypatch.setattr(engine_module, 'Worker', Vision)
+    cfg['shutdown_drain_s'] = 0.
+    cfg['mapping']['enabled'] = False
+    engine = Engine(cfg, root / cfg['rigs']['euroc'], tmp_path / 'run',
+                    meta=dict(sequence='fake', agent_id='robot_01', session_id='sess_01'))
+    drive(engine, 8)
+    engine.close()
+    manifest = read_manifest(engine.out / 'manifest.json', require_files=True)
+    assert manifest['agent_id'] == 'robot_01'
+    assert manifest['session_id'] == 'sess_01'
+    assert manifest['status'] == 'completed'
+    assert manifest['quality_counters']['poses'] == 6

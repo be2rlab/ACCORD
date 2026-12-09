@@ -14,43 +14,70 @@ def stack(submaps, poses, scales, cfg):
             K.append(np.asarray(sm['intrinsics'][i], float))
             T.append(np.asarray(poses[m], float) @ np.asarray(sm['poses'][i], float))
             window.append(m)
-    return dict(depth=np.stack(depth), K=np.stack(K), T=np.stack(T), window=np.asarray(window))
+    shapes = {d.shape for d in depth}
+    depth_out = np.stack(depth) if len(shapes) == 1 else depth
+    return dict(depth=depth_out, K=np.stack(K), T=np.stack(T), window=np.asarray(window))
 
 
-def project(i, D, cos_min, step, gate):
-    h, w = D['depth'].shape[1:]
-    v, u = np.mgrid[step // 2:h:step, step // 2:w:step]
-    v, u = v.ravel(), u.ravel()
-    z = D['depth'][i][v, u]
-    keep = np.isfinite(z)
-    u, v, z = u[keep], v[keep], z[keep].astype(np.float64)
-    n = len(D['depth'])
-    median = np.full(n, np.nan)
-    if len(z) < 100:
-        return median, np.zeros(n, int)
-    cam = np.column_stack((u, v, np.ones(len(z)))) @ np.linalg.inv(D['K'][i]).T * z[:, None]
-    X = (cam @ D['T'][i][:3, :3].T + D['T'][i][:3, 3]).astype(np.float32)
-    R, c = D['T'][:, :3, :3].astype(np.float32), D['T'][:, :3, 3].astype(np.float32)
+def _project_group(X, c_i, target_depths, target_K, target_T, cos_min, gate):
+    """Project world points ``X`` from source frame ``c_i`` into a batch of same-resolution target frames."""
+    n = len(target_depths)
+    h, w = target_depths.shape[1:]
+    R = target_T[:, :3, :3].astype(np.float32)
+    c = target_T[:, :3, 3].astype(np.float32)
     rel = X[None] - c[:, None]
     Xc = np.matmul(rel, R)
     zc = Xc[..., 2]
-    uvw = np.matmul(Xc, D['K'].astype(np.float32).transpose(0, 2, 1))
+    uvw = np.matmul(Xc, target_K.astype(np.float32).transpose(0, 2, 1))
     with np.errstate(divide='ignore', invalid='ignore'):
         ub = np.rint(uvw[..., 0] / zc).astype(np.int32)
         vb = np.rint(uvw[..., 1] / zc).astype(np.int32)
-        own = X - c[i]
+        own = X - c_i
         cos = (np.einsum('jnk,nk->jn', rel, own)
                / (np.linalg.norm(rel, axis=2) * np.linalg.norm(own, axis=1)[None]))
     ok = (zc > .15) & (ub >= 0) & (ub < w) & (vb >= 0) & (vb < h) & (cos >= cos_min)
     ub, vb = np.where(ok, ub, 0), np.where(ok, vb, 0)
-    zb = D['depth'][np.arange(n)[:, None], vb, ub]
+    zb = target_depths[np.arange(n)[:, None], vb, ub]
     with np.errstate(divide='ignore', invalid='ignore'):
         r = np.log(zb) - np.log(zc)
     ok &= np.isfinite(r) & (np.abs(r) < gate)       # beyond the gate: an occlusion, not a scale error
     count = ok.sum(1)
+    median = np.full(n, np.nan)
     rows = np.flatnonzero(count >= 50)
     if len(rows):
         median[rows] = np.nanmedian(np.where(ok, r, np.nan)[rows], axis=1)
+    return median, count
+
+
+def project(i, D, cos_min, step, gate):
+    src_depth = D['depth'][i]
+    h, w = src_depth.shape
+    v, u = np.mgrid[step // 2:h:step, step // 2:w:step]
+    v, u = v.ravel(), u.ravel()
+    z = src_depth[v, u]
+    keep = np.isfinite(z)
+    u, v, z = u[keep], v[keep], z[keep].astype(np.float64)
+    n = len(D['depth'])
+    if len(z) < 100:
+        return np.full(n, np.nan), np.zeros(n, int)
+    cam = np.column_stack((u, v, np.ones(len(z)))) @ np.linalg.inv(D['K'][i]).T * z[:, None]
+    X = (cam @ D['T'][i][:3, :3].T + D['T'][i][:3, 3]).astype(np.float32)
+    c_i = D['T'][i][:3, 3].astype(np.float32)
+
+    if isinstance(D['depth'], np.ndarray):
+        return _project_group(X, c_i, D['depth'], D['K'], D['T'], cos_min, gate)
+
+    median = np.full(n, np.nan)
+    count = np.zeros(n, int)
+    by_shape = {}
+    for idx, arr in enumerate(D['depth']):
+        by_shape.setdefault(arr.shape, []).append(idx)
+    for indices in by_shape.values():
+        idx_arr = np.asarray(indices, int)
+        grp_depths = np.stack([D['depth'][k] for k in idx_arr])
+        grp_median, grp_count = _project_group(X, c_i, grp_depths, D['K'][idx_arr], D['T'][idx_arr], cos_min, gate)
+        median[idx_arr] = grp_median
+        count[idx_arr] = grp_count
     return median, count
 
 
@@ -192,7 +219,9 @@ class Agreement:
 
     def pair(self, i, targets):
         index = np.r_[i, targets]
-        D = dict(depth=np.stack([self.depth[k] * np.float32(self.scale[k]) for k in index]),
+        depths = [self.depth[k] * np.float32(self.scale[k]) for k in index]
+        depth_arg = np.stack(depths) if len({d.shape for d in depths}) == 1 else depths
+        D = dict(depth=depth_arg,
                  K=np.stack([self.K[k] for k in index]), T=np.stack([self.T[k] for k in index]))
         median, count = project(0, D, self.cos_min, self.step, self.gate)
         self.median[i, targets], self.count[i, targets] = median[1:], count[1:]

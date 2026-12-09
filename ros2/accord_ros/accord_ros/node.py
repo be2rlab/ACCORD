@@ -1,5 +1,6 @@
 """ROS 2 node that feeds camera and IMU messages to ACCORD's online engine."""
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import sys
@@ -14,11 +15,13 @@ import numpy as np
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import Image, Imu, PointCloud2, PointField
+from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 import yaml
 from scipy.spatial.transform import Rotation
 
 from .pointcloud import pack_xyzrgb, read_active_ply
+from .protocol import decode_agent_correction, encode_submap_summary
 from .sync import SensorBuffer
 
 
@@ -36,6 +39,9 @@ class AccordNode(Node):
         self.declare_parameter('rig_config', 'config/phone/estimator_config.yaml')
         self.declare_parameter('output_dir', '')
         self.declare_parameter('mapping_enabled', True)
+        self.declare_parameter('agent_id', '')
+        self.declare_parameter('run_id', '')
+        self.declare_parameter('session_id', '')
         self.declare_parameter('seed', 0)
         self.declare_parameter('image_topic', '/camera/image')
         self.declare_parameter('imu_topic', '/imu')
@@ -47,6 +53,11 @@ class AccordNode(Node):
         self.declare_parameter('max_pending_imu', 20000)
         self.declare_parameter('pointcloud_topic', '/accord/points')
         self.declare_parameter('pointcloud_publish_period_s', 1.0)
+        self.declare_parameter('namespace_frames', False)
+        self.declare_parameter('publish_submap_summary', False)
+        self.declare_parameter('summary_topic', '/accord/submap_summary')
+        self.declare_parameter('correction_topic', '/accord/agent_correction')
+        self.declare_parameter('summary_publish_period_s', 1.0)
 
         def in_root(value):
             path = Path(value).expanduser()
@@ -87,9 +98,20 @@ class AccordNode(Node):
         from accord.filter import read_camera
 
         self.camera_resolution = tuple(int(value) for value in read_camera(rig_path)['resolution'])
+        self.agent_id = str(self.get_parameter('agent_id').value)
+        self.run_id = str(self.get_parameter('run_id').value)
+        self.session_id = str(self.get_parameter('session_id').value) or 'live_session'
+        namespace_frames = bool(self.get_parameter('namespace_frames').value) and bool(self.agent_id)
         self.world_frame = str(self.get_parameter('world_frame').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
         self.camera_frame = str(self.get_parameter('camera_frame').value)
+        if namespace_frames:
+            if self.world_frame == 'map':
+                self.world_frame = f'{self.agent_id}/map'
+            if self.base_frame == 'base_link':
+                self.base_frame = f'{self.agent_id}/base_link'
+            if self.camera_frame == 'camera_link':
+                self.camera_frame = f'{self.agent_id}/camera_link'
         self.image_topic = str(self.get_parameter('image_topic').value)
         self.imu_topic = str(self.get_parameter('imu_topic').value)
         self.buffer = SensorBuffer(
@@ -106,15 +128,26 @@ class AccordNode(Node):
         self.pointcloud_topic = str(self.get_parameter('pointcloud_topic').value)
         self.tf_broadcaster = TransformBroadcaster(self)
         self.active_map_path = Path(output) / 'map' / 'active.ply'
+        self.map_index_path = Path(output) / 'map' / 'map_index.json'
         self.last_pointcloud_mtime = None
         self.last_pointcloud = None
+        self.last_index_mtime = None
+        self.published_submaps = set()
+        self.summary_matcher = None
+        self.summary_cfg = dict(cfg['mapping'])
+        self.last_correction_version = -1
+        self.latest_agent_correction = None
         self.engine = Engine(
             cfg,
             rig_path,
             output,
-            meta=dict(dataset='ros2', sequence=Path(output).name, data_root=str(root)),
+            meta=dict(dataset='ros2', sequence=Path(output).name, data_root=str(root),
+                      **{key: str(self.get_parameter(key).value) for key in ('agent_id', 'run_id', 'session_id')
+                         if str(self.get_parameter(key).value)}),
             pose_callback=self.publish_pose,
         )
+        self.run_id = self.run_id or self.engine.meta.get('run_id') or Path(output).name
+        self.agent_id = self.agent_id or self.engine.meta.get('agent_id') or 'default'
         self.failure = None
         self.closed = False
         self.vision_error_reported = False
@@ -138,6 +171,21 @@ class AccordNode(Node):
             self.pointcloud_timer = self.create_timer(pointcloud_period, self.publish_pointcloud)
         else:
             self.get_logger().info('PointCloud2 publishing is inactive because mapping_enabled is false')
+
+        self.summary_pub = None
+        self.summary_timer = None
+        self.correction_sub = None
+        if bool(self.get_parameter('publish_submap_summary').value):
+            self.summary_pub = self.create_publisher(String, str(self.get_parameter('summary_topic').value), 20)
+            self.correction_sub = self.create_subscription(
+                String,
+                str(self.get_parameter('correction_topic').value),
+                self.on_agent_correction,
+                20,
+            )
+            if cfg['mapping']['enabled']:
+                summary_period = max(0.2, float(self.get_parameter('summary_publish_period_s').value))
+                self.summary_timer = self.create_timer(summary_period, self.publish_submap_summaries)
         self.get_logger().info(
             f'ACCORD ready: image={self.image_topic}, imu={self.imu_topic}, '
             f'output={output}, mapping={cfg["mapping"]["enabled"]}'
@@ -258,6 +306,79 @@ class AccordNode(Node):
         self.last_pointcloud_mtime = mtime
         self.last_pointcloud = cloud
         self.get_logger().info(f'Published {cloud.width} points on {self.pointcloud_topic}')
+
+    def apply_agent_correction(self, correction):
+        """Accept an incoming coordinator correction only if it targets this agent with newer version."""
+        if correction.get('agent_id') != self.agent_id:
+            return False
+        version = int(correction.get('version', -1))
+        if version <= self.last_correction_version:
+            return False
+        self.last_correction_version = version
+        self.latest_agent_correction = correction
+        return True
+
+    def on_agent_correction(self, msg):
+        try:
+            correction = decode_agent_correction(msg.data)
+        except (ValueError, KeyError, TypeError) as exc:
+            self.get_logger().warning(f'Ignored invalid AgentCorrection: {exc}')
+            return
+        self.apply_agent_correction(correction)
+
+    def publish_submap_summaries(self):
+        if self.summary_pub is None:
+            return
+        try:
+            mtime = self.map_index_path.stat().st_mtime_ns
+        except FileNotFoundError:
+            return
+        if mtime == self.last_index_mtime:
+            return
+        try:
+            index = json.loads(self.map_index_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return
+        self.last_index_mtime = mtime
+
+        from accord.mapper.features import Features
+        from accord.multi_agent.descriptors import extract_submap_features
+
+        for sid in sorted(index.get('submaps') or {}):
+            if sid in self.published_submaps:
+                continue
+            entry = index['submaps'][sid]
+            npz_path = self.map_index_path.parent / entry['file']
+            if not npz_path.is_file():
+                continue
+            try:
+                with np.load(npz_path, allow_pickle=False) as archive:
+                    sm = {k: archive[k].copy() for k in archive.files}
+                if self.summary_matcher is None:
+                    self.summary_matcher = Features(self.summary_cfg)
+                feat = extract_submap_features(sm, int(entry.get('center', 0)), self.summary_matcher, self.summary_cfg)
+                msg = String()
+                msg.data = encode_submap_summary(
+                    session_id=self.session_id,
+                    agent_id=self.agent_id,
+                    run_id=self.run_id,
+                    submap_id=sid,
+                    timestamp_ns=int(round(float(entry['timestamp']) * 1e9)),
+                    T_odom_submap=entry['T_odom_submap'],
+                    T_map_submap=entry['T_map_submap'],
+                    path_m=0.0,
+                    K=feat['K'],
+                    shape=feat['shape'],
+                    global_descriptor=feat['global_descriptor'],
+                    pixels=feat['pixels'],
+                    descriptors=feat['descriptors'],
+                    depth=feat['depth'],
+                    submap_file=entry['file'],
+                )
+                self.summary_pub.publish(msg)
+                self.published_submaps.add(sid)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.get_logger().warning(f'Failed publishing summary for submap {sid}: {exc}')
 
     @staticmethod
     def set_pose(target, matrix):

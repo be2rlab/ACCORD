@@ -116,6 +116,8 @@ class PointFactor:
 
 
 class Graph:
+    DOF = 5
+
     def __init__(self):
         self.nodes, self.free, self.factors = {}, {}, []
 
@@ -149,6 +151,29 @@ class Graph:
         out[:3, 3] = transform[:3, 3] + step[:3]
         return out
 
+    def connected_components(self):
+        """Return deterministically ordered connected components over pose-constraining factors."""
+        neighbours = {k: set() for k in self.nodes}
+        for f in self.factors:
+            if not isinstance(f, ScaleFactor):
+                neighbours[f.a].add(f.b)
+                neighbours[f.b].add(f.a)
+        seen, components = set(), []
+        for start in sorted(self.nodes):
+            if start in seen:
+                continue
+            comp, stack = {start}, [start]
+            seen.add(start)
+            while stack:
+                cur = stack.pop()
+                for nxt in neighbours[cur]:
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        comp.add(nxt)
+                        stack.append(nxt)
+            components.append(comp)
+        return components
+
     def check_connected(self):
         """Every node must reach the fixed one through factors that constrain poses."""
         fixed = [k for k, free in self.free.items() if not free]
@@ -171,7 +196,7 @@ class Graph:
         offsets, n = {}, 0
         for key, free in self.free.items():
             if free:
-                offsets[key], n = n, n + 5
+                offsets[key], n = n, n + self.DOF
         rows, columns, data, errors, charts = [], [], [], [], {}
         cost, row = 0., 0
         for factor in self.factors:
@@ -182,7 +207,7 @@ class Graph:
                 if self.free[key]:
                     if key not in charts:
                         charts[key] = self.chart(nodes[key])
-                    rr, cc = np.indices((len(residual), 5))
+                    rr, cc = np.indices((len(residual), self.DOF))
                     rows.append((rr + row).ravel())
                     columns.append((cc + offsets[key]).ravel())
                     data.append((block @ charts[key]).ravel())
@@ -209,7 +234,7 @@ class Graph:
                     warnings.simplefilter('error', MatrixRankWarning)
                     delta = spsolve(h + diags(damping * diagonal), -g)
                 try:
-                    trial = {key: self.retract(value, delta[offsets[key]:offsets[key] + 5]) if self.free[key] else value
+                    trial = {key: self.retract(value, delta[offsets[key]:offsets[key] + self.DOF]) if self.free[key] else value
                              for key, value in self.nodes.items()}
                     trial_cost = self.system(trial, False)[0]
                 except (ValueError, np.linalg.LinAlgError, OverflowError):
@@ -224,3 +249,17 @@ class Graph:
                 damping *= 10.
             if not accepted or cost - trial_cost < relative_tolerance * max(1., cost):
                 break
+
+
+class Sim3Graph(Graph):
+    """Full 7-DoF Sim(3) pose graph for multi-agent global alignment."""
+
+    DOF = 7
+
+    @staticmethod
+    def chart(transform):
+        return np.eye(7)
+
+    @staticmethod
+    def retract(transform, step):
+        return transform @ sim3.exp(step)

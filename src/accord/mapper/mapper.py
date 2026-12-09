@@ -7,7 +7,7 @@ import time
 import cv2
 import numpy as np
 
-from . import revisit, sim3
+from . import matching, revisit, sim3
 from .features import Features
 from .filtering import filter_depth, usable
 from .frame_scale import refine_frame_scales
@@ -280,52 +280,30 @@ class Mapper:
 
     def match_windows(self, old, current, depth_tolerance):
         cfg = self.cfg
-        a, b = old['features'], current['features']
-        pairs = self.matcher.match(a, b)
-        if len(pairs) < cfg['loop_min_matches']:
+        res = matching.verify_pair(
+            old['features'],
+            current['features'],
+            self.matcher,
+            cfg,
+            depth_tolerance=depth_tolerance,
+            bidirectional=False,
+        )
+        if not res['accepted']:
             return None
-        query, train = pairs.T
-        uv0, uv1 = a['pixels'][query], b['pixels'][train]
-        z0, z1 = a['depth'][query], b['depth'][train]
-        xyz = np.column_stack((uv0, np.ones(len(z0)))) @ np.linalg.inv(a['K']).T * z0[:, None]
-        ok, rvec, trans, inliers = cv2.solvePnPRansac(
-            xyz, uv1, b['K'], None, iterationsCount=100, reprojectionError=cfg['loop_reprojection_px'],
-            confidence=.999, flags=cv2.SOLVEPNP_EPNP)
-        if not ok or inliers is None:
-            return None
-        good = inliers.ravel()
-        if len(good) < cfg['loop_min_inliers'] or len(good) / len(xyz) < cfg['loop_min_inlier_ratio']:
-            return None
-        for uv, shape in ((uv0[good], a['shape']), (uv1[good], b['shape'])):      # inliers spread over the image
-            tiles = np.floor(uv / np.array([shape[1], shape[0]]) * 4).astype(int)
-            if len(np.unique(tiles, axis=0)) < 4:
-                return None
-        rvec, trans = cv2.solvePnPRefineLM(xyz[good], uv1[good], b['K'], None, rvec, trans)
-        rotation = cv2.Rodrigues(rvec)[0]
-        transformed = xyz[good] @ rotation.T + trans.reshape(3)
-        depth_error = np.median(np.abs(transformed[:, 2] - z1[good]) / z1[good])
-        if np.any(transformed[:, 2] <= 0) or depth_error > depth_tolerance:
-            return None
-        ratio = float(np.median(z1[good] / transformed[:, 2]))
-        if not np.isfinite(ratio) or ratio <= 0:
-            return None
-        current_from_old = np.eye(4)
-        current_from_old[:3, :3], current_from_old[:3, 3] = rotation, trans.ravel()
-        measurement = np.linalg.inv(current_from_old)
+        measurement = res['T_a_b']
         admitted, innovation = self.agrees_with_odometry(old, current, measurement)
         if not admitted:
             return None
-        xyz1 = np.column_stack((uv1, np.ones(len(z1)))) @ np.linalg.inv(b['K']).T * z1[:, None]
-        support = good[np.abs(transformed[:, 2] - z1[good]) / z1[good] < depth_tolerance]
-        if len(support) < cfg['loop_min_inliers']:
-            return None
-        support = support[np.linspace(0, len(support) - 1, min(len(support), int(cfg['sparse_max_points']))).astype(int)]
-        info = dict(baseline_m=float(np.linalg.norm(measurement[:3, 3])),
-                    innovation_m=float(np.linalg.norm(innovation[:3])),
-                    innovation_deg=float(np.degrees(np.linalg.norm(innovation[3:6]))),
-                    depth_ratio=ratio, inliers=int(len(good)), depth_median_m=float(np.median(z1[good])),
-                    measurement=measurement.tolist())
-        return measurement, info, (xyz[support], xyz1[support])
+        info = dict(
+            baseline_m=res['baseline_m'],
+            innovation_m=float(np.linalg.norm(innovation[:3])),
+            innovation_deg=float(np.degrees(np.linalg.norm(innovation[3:6]))),
+            depth_ratio=res['scale'],
+            inliers=res['inliers'],
+            depth_median_m=res['depth_median_m'],
+            measurement=measurement.tolist(),
+        )
+        return measurement, info, (res['points_a'], res['points_b'])
 
     def agrees_with_odometry(self, old, current, measurement):
         cfg = self.cfg
@@ -497,6 +475,7 @@ class Mapper:
             self.export_stale = True        # the live file lags; flush() brings it up to date
         self.last_time = last_time
         self.write_index()
+        self.write_graph()
         # The correction of the odometry by the map, for the live pose stream. A pose, not a similarity:
         # the node's scale belongs to its depth.
         correction = sim3.pose(record['pose']) @ np.linalg.inv(odom)
@@ -556,6 +535,50 @@ class Mapper:
         temp = self.root / 'map_index.tmp.json'
         temp.write_text(json.dumps(value, indent=2, allow_nan=False))
         temp.replace(self.root / 'map_index.json')
+
+    def write_graph(self):
+        """Serialize the local pose graph nodes and edges atomically to map/graph.json."""
+        nodes = {
+            key: dict(
+                t=float(node['t']),
+                path_m=float(node['path_m']),
+                T_odom_submap=np.asarray(node['odom'], float).tolist(),
+                T_map_submap=np.asarray(node['pose'], float).tolist(),
+            )
+            for key, node in self.nodes.items()
+        }
+        edges = []
+        for edge in self.edges:
+            kind = edge['kind']
+            if kind == 'odometry':
+                edges.append(dict(
+                    a=edge['a'],
+                    b=edge['b'],
+                    kind='odometry',
+                    measurement=np.asarray(edge['measurement'], float).tolist(),
+                    sigmas=np.asarray(edge['sigmas'], float).tolist(),
+                ))
+            elif kind == 'scale':
+                edges.append(dict(
+                    a=edge['a'],
+                    b=edge['b'],
+                    kind='scale',
+                    log_ratio=float(edge['log_ratio']),
+                    sigma_log=float(edge['sigma_log']),
+                ))
+            elif kind == 'points':
+                edges.append(dict(
+                    a=edge['a'],
+                    b=edge['b'],
+                    kind='points',
+                    points_a=np.asarray(edge['points_a'], float).tolist(),
+                    points_b=np.asarray(edge['points_b'], float).tolist(),
+                    info=edge.get('info'),
+                ))
+        payload = dict(schema='accord.local_graph', schema_version=1, nodes=nodes, edges=edges)
+        temp = self.root / 'graph.tmp.json'
+        temp.write_text(json.dumps(payload, allow_nan=False))
+        temp.replace(self.root / 'graph.json')
 
     def live_map_inputs(self):
         return list(self.geometry.values()), {k: self.nodes[k]['pose'].copy() for k in self.geometry}

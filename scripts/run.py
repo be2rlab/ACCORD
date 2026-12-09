@@ -34,6 +34,9 @@ def main(argv=None):
     p.add_argument('--start-offset', type=float, default=0.)
     p.add_argument('--no-map', action='store_true', help='the filter alone')
     p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--agent-id', help='stable agent identifier for multi-agent artifacts')
+    p.add_argument('--run-id', help='identifier for this execution (generated when omitted)')
+    p.add_argument('--session-id', help='optional multi-agent session identifier')
     p.add_argument('--set', action='append', default=[], metavar='a.b=VALUE', help='change one setting; repeatable')
     p.add_argument('--poses', type=Path, help='a TUM file of reference camera poses, mapped on in place of the filter\'s '
                    '(scripts/reference_poses.py)')
@@ -67,6 +70,12 @@ def main(argv=None):
     start, end = interval(ds, a.start_offset, a.seconds)
     meta = dict(dataset=a.dataset, sequence=a.sequence, data_root=str(a.data.resolve()), seed=a.seed, rate=a.rate,
                 interval_start=start, interval_end=end, overrides=list(a.set))
+    if a.agent_id is not None:
+        meta['agent_id'] = a.agent_id
+    if a.run_id is not None:
+        meta['run_id'] = a.run_id
+    if a.session_id is not None:
+        meta['session_id'] = a.session_id
     poses = None
     if a.poses:
         from scipy.spatial.transform import Rotation

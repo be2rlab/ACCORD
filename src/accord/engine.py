@@ -8,6 +8,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 from . import context
+from .artifacts import new_run_id, validate_id, write_manifest
 from .datasets import Camera
 from .filter import Filter, materialize, read_camera
 from .geometry import body_pose, camera_pose, json_safe, tum_line
@@ -32,6 +33,13 @@ class Engine:
         the filter still runs and gives the camera's pose on the body. ``pose_callback`` receives
         ``(t, body_pose, camera_pose, map_body_pose, map_camera_pose)`` for each pose."""
         self.cfg, self.out, self.meta = cfg, Path(out).resolve(), dict(meta or {})
+        if any(self.meta.get(name) is not None for name in ('agent_id', 'run_id', 'session_id')):
+            self.meta.setdefault('agent_id', 'default')
+            self.meta.setdefault('run_id', new_run_id())
+            if self.meta.get('session_id') is not None:
+                validate_id(self.meta['session_id'], 'session_id')
+            validate_id(self.meta['agent_id'], 'agent_id')
+            validate_id(self.meta['run_id'], 'run_id')
         self.reference = None if poses is None else (np.asarray(poses[0], float), np.asarray(poses[1], float))
         self.pose_callback = pose_callback
         self.meta['reference_poses'] = self.reference is not None
@@ -230,3 +238,14 @@ class Engine:
         self.error = error or (None if self.poses else 'no initialization')
         self.write_status()
         self.events.close()
+        if any(self.meta.get(name) is not None for name in ('agent_id', 'run_id', 'session_id')):
+            try:
+                write_manifest(self.out, self.meta.get('agent_id', 'default'), self.meta.get('run_id'),
+                               self.meta.get('session_id'), self.status)
+            except (OSError, ValueError) as exc:
+                try:
+                    with (self.out / 'events.jsonl').open('a', encoding='utf-8') as stream:
+                        stream.write(json.dumps(json_safe(dict(kind='manifest_failed', wall=time.monotonic(),
+                                                               reason=str(exc))), allow_nan=False) + '\n')
+                except OSError:
+                    pass

@@ -120,6 +120,12 @@ def test_windows_that_agree_with_the_odometry_leave_the_map_on_it(mapper, mappin
     index = json.loads((mapper.root / 'map_index.json').read_text())
     assert list(index['submaps']) == list(mapper.nodes) and index['last_sensor_time'] == 6.5
     np.testing.assert_allclose(index['submaps']['000003']['T_map_submap'], mapper.nodes['000003']['pose'])
+    graph_data = json.loads((mapper.root / 'graph.json').read_text())
+    assert graph_data['schema'] == 'accord.local_graph' and graph_data['schema_version'] == 1
+    assert list(graph_data['nodes']) == list(mapper.nodes)
+    assert graph_data['nodes']['000003']['path_m'] == pytest.approx(.36, abs=1e-9)
+    assert [(e['a'], e['b'], e['kind']) for e in graph_data['edges'][:3]] == [
+        ('000000', '000001', 'odometry'), ('000000', '000001', 'points'), ('000000', '000001', 'scale')]
 
 
 def test_windows_that_share_images_measure_the_ratio_of_their_depths(mapper, mapping):
