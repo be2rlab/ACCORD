@@ -20,7 +20,13 @@ def main(argv=None):
     p.add_argument('--pixel-step', type=int, help='override pixel sampling step')
     p.add_argument('--dof', type=int, default=5, choices=(5, 7), help='global graph optimization DoF (5 or 7)')
     p.add_argument('--no-legacy', action='store_true', help='require manifest.json on every agent run')
+    p.add_argument('--max-depth-m', type=float, default=None, help='optional max depth threshold for fused surface points')
+    p.add_argument('--gravity-prior-deg', type=float, default=2.0, help='gravity alignment prior sigma in degrees (dof=7)')
     a = p.parse_args(argv)
+
+    cfg = {'gravity_prior_deg': a.gravity_prior_deg}
+    if a.max_depth_m is not None:
+        cfg['fuse_depth_max_m'] = float(a.max_depth_m)
 
     try:
         report = fuse_session(
@@ -33,6 +39,7 @@ def main(argv=None):
             dof=a.dof,
             allow_legacy=not a.no_legacy,
             strict=True,
+            cfg=cfg,
         )
     except QualityGateError as exc:
         print(f'Fusion quality gate failed: {exc}', file=sys.stderr)

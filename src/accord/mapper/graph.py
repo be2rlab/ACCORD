@@ -64,6 +64,30 @@ class ScaleFactor:
 
 
 @dataclass
+class GravityFactor:
+    """Align a node's local up direction with world vertical UP = [0, 0, 1]."""
+    a: str
+    local_up: np.ndarray
+    sigma_rad: float
+    huber_delta: float = 2.
+    b: str | None = None
+
+    def linearize(self, nodes, jacobians=True):
+        node = nodes[self.a]
+        r = node[:3, :3] / sim3.scale(node)
+        u_loc = np.asarray(self.local_up, float)
+        residual = (r @ u_loc)[:2]
+        blocks = {}
+        if jacobians:
+            ux, uy, uz = u_loc
+            skew_u = np.array([[0., -uz, uy], [uz, 0., -ux], [-uy, ux, 0.]])
+            j = np.zeros((2, 7))
+            j[:, 3:6] = -(r @ skew_u)[:2, :]
+            blocks = {self.a: j}
+        return robust(residual, blocks, np.full(2, float(self.sigma_rad)), self.huber_delta)
+
+
+@dataclass
 class PointFactor:
     a: str
     b: str
@@ -73,6 +97,7 @@ class PointFactor:
     sigma_radial: float
     sigma_lateral: float
     huber_delta: float = 2.
+    weight: float = 1.0
     _whitener: np.ndarray = field(default=None, init=False, repr=False)
 
     def covariance(self, points, transform):
@@ -97,8 +122,9 @@ class PointFactor:
         residual = np.einsum('kij,kj->ki', self._whitener, difference)
         lengths = np.linalg.norm(residual, axis=1)
         d = self.huber_delta
+        factor_w = max(float(self.weight), 1e-6)
         costs = np.where(lengths <= d, .5 * lengths ** 2, d * (lengths - .5 * d))
-        weights = np.sqrt(np.minimum(1., d / np.maximum(lengths, 1e-30)) / len(pa))
+        weights = np.sqrt(factor_w * np.minimum(1., d / np.maximum(lengths, 1e-30)) / len(pa))
         blocks = {}
         if jacobians:
             def block(points, transform):
@@ -112,7 +138,7 @@ class PointFactor:
                 out = np.einsum('kij,kjl->kil', self._whitener, out)
                 return (out * weights[:, None, None]).reshape(-1, 7)
             blocks = {self.a: block(pa, a), self.b: -block(pb, b)}
-        return float(costs.mean()), (residual * weights[:, None]).ravel(), blocks
+        return float(factor_w * costs.mean()), (residual * weights[:, None]).ravel(), blocks
 
 
 class Graph:
@@ -128,7 +154,11 @@ class Graph:
         self.free[key] = free
 
     def add(self, factor):
-        if factor.a == factor.b or factor.a not in self.nodes or factor.b not in self.nodes:
+        b = getattr(factor, 'b', None)
+        if b is None:
+            if factor.a not in self.nodes:
+                raise ValueError('A unary factor needs an existing node')
+        elif factor.a == b or factor.a not in self.nodes or b not in self.nodes:
             raise ValueError('A factor needs two distinct existing nodes')
         self.factors.append(factor)
 
@@ -155,9 +185,10 @@ class Graph:
         """Return deterministically ordered connected components over pose-constraining factors."""
         neighbours = {k: set() for k in self.nodes}
         for f in self.factors:
-            if not isinstance(f, ScaleFactor):
-                neighbours[f.a].add(f.b)
-                neighbours[f.b].add(f.a)
+            b = getattr(f, 'b', None)
+            if b is not None and not isinstance(f, ScaleFactor):
+                neighbours[f.a].add(b)
+                neighbours[b].add(f.a)
         seen, components = set(), []
         for start in sorted(self.nodes):
             if start in seen:
@@ -181,9 +212,10 @@ class Graph:
             raise ValueError('Fix a reference node to remove the global gauge')
         neighbours = {k: set() for k in self.nodes}
         for f in self.factors:
-            if not isinstance(f, ScaleFactor):
-                neighbours[f.a].add(f.b)
-                neighbours[f.b].add(f.a)
+            b = getattr(f, 'b', None)
+            if b is not None and not isinstance(f, ScaleFactor):
+                neighbours[f.a].add(b)
+                neighbours[b].add(f.a)
         reached, stack = set(fixed), list(fixed)
         while stack:
             for other in neighbours[stack.pop()] - reached:

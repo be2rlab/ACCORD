@@ -101,13 +101,28 @@ class MultiAgentCoordinator:
         accepted_idx = []
         rejected_map = {}
         if pcm_inputs:
+            paths_by_agent = {}
+            for aid, pose_map in self.local_poses.items():
+                cum = 0.0
+                prev_t = None
+                agent_paths = {}
+                for sid in sorted(pose_map):
+                    t_vec = np.asarray(pose_map[sid], float)[:3, 3]
+                    if prev_t is not None:
+                        cum += float(np.linalg.norm(t_vec - prev_t))
+                    prev_t = t_vec
+                    agent_paths[sid] = cum
+                paths_by_agent[aid] = agent_paths
             accepted_idx, rejected_map = select_consistent_set(
                 pcm_inputs,
                 self.local_poses,
                 min_clique_size=int(self.cfg.get('pcm_min_consistent_loops', 2)),
                 max_translation_m=float(self.cfg.get('pcm_max_translation_m', 0.5)),
                 max_rotation_deg=float(self.cfg.get('pcm_max_rotation_deg', 15.0)),
-                max_log_scale=float(self.cfg.get('pcm_max_log_scale', 0.15)),
+                max_log_scale=float(self.cfg.get('pcm_max_log_scale', 0.20)),
+                paths_by_agent=paths_by_agent,
+                drift_m_per_m=float(self.cfg.get('pcm_drift_m_per_m', 0.025)),
+                drift_deg_per_m=float(self.cfg.get('pcm_drift_deg_per_m', 0.08)),
             )
 
         graph = GlobalGraph(cfg=self.cfg)

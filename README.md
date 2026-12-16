@@ -187,23 +187,40 @@ ACCORD supports combining multiple independent camera-IMU runs into one consiste
 | Global fused map (`vio13`, 10 s overlap) | Overlap & inter-agent loop constraints |
 |---|---|
 | ![ACCORD multi-agent fused map on Phone Rig vio13](docs/multi-agent-vio13-overview.jpg) | ![Close-up of the 10-second overlap and inter-agent constraints](docs/multi-agent-vio13-overlap.jpg) |
+| **4-agent cross-device `vio11` (`4/4` aligned, `0.229 m` ATE)** | **3-agent cross-device `vio13` (`3/3` aligned, `0.507 m` ATE)** |
+| ![4-agent multi-session map on Phone Rig vio11](docs/multi-agent-vio11-4agent.jpg) | ![3-agent cross-device map on Phone Rig vio13](docs/multi-agent-vio13-3agent.jpg) |
+| **2-agent indoor corridors `vio01` (iPhone + Samsung)** | **2-agent EuRoC Room 1 (`V1_01` + `V1_02`, `0.031 m` ATE)** |
+| ![2-agent cross-device corridor map on Phone Rig vio01](docs/multi-agent-vio01-cross-device.jpg) | ![2-agent indoor Vicon room map on EuRoC Room 1](docs/multi-agent-euroc-room1.jpg) |
 
-*Two-agent split on Phone Rig `vio13` with 10 s of shared overlap (`--mode auto --dof 7 --revisit`): `robot_01` (cyan), `robot_02` (orange), submap nodes (white), and verified `inter_agent` constraints (magenta).*
+*Multi-agent Rerun visualizations (`--mode auto --dof 7 --revisit`): each trajectory uses a distinct per-agent color (cyan, orange, green, pink), white markers show submap graph nodes, and magenta edges show verified `inter_agent` Sim(3) constraints.*
 
 ### Implemented capabilities
 
 - **Immutable run artifacts & graph serialization**: passing `--agent-id`, `--run-id`, and `--session-id` to `scripts/run.py` or `accord_node` emits a SHA-256 verified `manifest.json` alongside `map/graph.json` (`accord.local_graph` v1) without altering single-agent behaviour. Existing legacy runs without `manifest.json` remain readable.
-- **Session manifest & offline fusion (`./accord fuse`)**: validates `accord.multi_agent` v1 session files, verifies input checksums, and supports `prior`, `auto` (no initial placement required), and `hybrid` modes while keeping source runs read-only.
-- **Automatic cross-agent registration & outlier rejection**: extracts compact L2-normalized global descriptors (`src/accord/multi_agent/descriptors.py`), retrieves candidate submap pairs (`retrieval.py`), verifies geometry bidirectionally with XFeat + LighterGlue PnP (`src/accord/mapper/matching.py`), and filters false positives via Pairwise Consistent Measurement Set Maximization (PCM maximum clique in `pcm.py`).
-- **Global Sim(3) pose graph & quality gates**: optimizes connected components rooted at the fixed reference gauge in 5-DoF or 7-DoF (`Sim3Graph`, `--dof 7`), marks disconnected agents as `unregistered` without polluting the map, and enforces quality gates in `report.json` and `constraints.json`.
-- **Multi-resolution revisit depth correction (`--revisit`)**: aligns depth scales across cameras with different image resolutions before voxel fusion (`src/accord/mapper/revisit.py`).
-- **Multi-agent Rerun viewer (`./accord view-session`)**: visualizes per-agent global trajectories, submap graph nodes, accepted `inter_agent` loop edges, `global_map.ply`, and the session quality report.
-- **Sequence-split benchmark helper (`scripts/run_split_multi_agent.py`)**: splits any recorded sequence (such as Phone Rig `vio13` or EuRoC `V1_01_easy`) into two overlapping segments, runs both agents, and fuses them automatically.
-- **Online ROS 2 coordination (`accord_coordinator`)**: subscribes to compact `SubmapSummary` messages (`ros2/accord_ros/accord_ros/protocol.py`, never dense `PointCloud2`), incrementally registers agents with VPR + PCM + `GlobalGraph`, publishes monotonic `AgentCorrection` updates, and broadcasts `global_map -> <agent_id>/map` TF frames (`ros2/accord_ros/launch/multi_agent.launch.py`).
+- **Session manifest & N-agent offline fusion (`./accord fuse`)**: validates `accord.multi_agent` v1 session files for 2, 3, 4+ agents, verifies input checksums, and supports `prior`, `auto` (no initial placement required), and `hybrid` modes while keeping source runs read-only.
+- **Two-stage registration & drift-adaptive PCM**: extracts compact L2-normalized global descriptors (`src/accord/multi_agent/descriptors.py`), handles dark/featureless fallback frames safely (`retrieval.py`), verifies geometry bidirectionally with XFeat + LightGlue PnP (`src/accord/mapper/matching.py`), filters outliers with drift-adaptive loop-cycle PCM (Tomita branch-and-bound max clique in `pcm.py`), and runs Stage-2 pose-guided spatial refinement (`find_pose_guided_constraints`) with local-neighborhood PCM and post-solve outlier pruning.
+- **Global Sim(3) pose graph & quality gates**: optimizes connected components rooted at the fixed reference gauge in 5-DoF or 7-DoF (`Sim3Graph`, `--dof 7`) with quality-weighted `PointFactor`s, unary `GravityFactor` alignment (`--gravity-prior-deg`), and metric scale anchoring, marks disconnected agents as `unregistered` without polluting the map, and enforces quality gates in `report.json` and `constraints.json`.
+- **Fast cross-agent revisit depth correction & weighted fusion (`--revisit`)**: uses frustum/FOV-culled `Agreement`, outlier depth-frame pruning (`agr.rejected()`), and confidence/inverse-depth-squared weighted voxel fusion across heterogeneous camera resolutions (`src/accord/mapper/revisit.py`, `fusion.py`).
+- **Multi-agent Ground-Truth evaluation & Rerun visualization**: `./accord score-session` evaluates solo vs Joint Multi-Agent ATE, Cross-Agent Alignment, and Surface Chamfer/F1; `./accord view-session` serves the live interactive Rerun viewer; and `scripts/render_session_preview.py` renders static high-resolution Rerun-style 3D previews.
+- **Sequence-split benchmark helper (`scripts/run_split_multi_agent.py`)**: splits any recorded sequence (such as Phone Rig `vio13` or EuRoC `V1_01_easy`) into overlapping segments, runs each agent independently, and fuses them automatically.
+- **Online ROS 2 coordination (`accord_coordinator`)**: subscribes to compact `SubmapSummary` messages (`ros2/accord_ros/accord_ros/protocol.py`, never dense `PointCloud2`), incrementally registers agents with VPR + loop-cycle PCM + `GlobalGraph`, publishes monotonic `AgentCorrection` updates, and broadcasts `global_map -> <agent_id>/map` TF frames (`ros2/accord_ros/launch/multi_agent.launch.py`).
+
+### Multi-scene & N-agent Ground-Truth benchmark (`--mode auto --dof 7 --revisit`)
+
+| Scene | Agents | Reg. | Accepted / Rejected | Solo ATE (m) | Joint ATE (m) | Surface Chamfer / F1@20cm |
+|---|---:|---:|---:|---:|---:|---:|
+| EuRoC `V1_01` + `V1_02` (indoor Vicon) | 2 | 2 / 2 | 352 / 323 | 0.042 / 0.044 | **0.031** | 0.464 m / 0.638 |
+| EuRoC `V1_01` split (indoor Vicon) | 2 | 2 / 2 | 294 / 119 | 0.036 / 0.089 | **0.049** | 0.549 m / 0.556 |
+| Phone Rig `vio01` (iPhone + Samsung, corridor) | 2 | 2 / 2 | 80 / 520 | 0.881 / 0.423 | **0.674** | 0.184 m / **0.675** |
+| Phone Rig `vio11` (iPhone + Samsung, daylight) | 2 | 2 / 2 | 311 / 546 | 0.277 / 0.284 | **0.236** | 0.178 m / **0.770** |
+| Phone Rig `vio11` (2x iPhone + 2x Samsung) | **4** | **4 / 4** | **491 / 2290** | 0.230–0.242 | **0.229** | **0.174 m / 0.772** |
+| Phone Rig `vio13` (iPhone + Samsung, night) | 2 | 2 / 2 | 262 / 1081 | 1.157 / 1.544 | **0.511** | **0.168 m / 0.683** |
+| Phone Rig `vio13` (2x iPhone + Samsung, night) | **3** | **3 / 3** | **252 / 1633** | 0.688 / 0.723 / 1.544 | **0.507** | **0.170 m / 0.680** |
+| Disjoint `V1_01` + `beerlab` (negative control) | 2 | 1 / 2 | 0 / 460 (0% FP) | — | — | — |
 
 ### Usage examples
 
-**1. Multi-session offline fusion:**
+**1. Multi-session offline fusion, GT scoring, & Rerun preview:**
 
 ```bash
 python3 scripts/run.py --dataset euroc --data data/euroc --sequence V1_01_easy \
@@ -211,12 +228,15 @@ python3 scripts/run.py --dataset euroc --data data/euroc --sequence V1_01_easy \
 python3 scripts/run.py --dataset euroc --data data/euroc --sequence V1_02_medium \
   --out runs/ma_v1_02 --agent-id robot_02 --run-id run_v1_02 --session-id euroc_room1
 
-# Fuse with automatic VPR+PCM registration, 7-DoF Sim(3) solve, and revisit correction (GPU recommended for XFeat)
+# Fuse with two-stage VPR+PCM, 7-DoF Sim(3) solve, and revisit correction (GPU recommended for XFeat)
 scripts/docker.sh python3 scripts/fuse_session.py \
-  --session runs/euroc_room1.yaml --out runs/euroc_room1_fused --mode auto --dof 7 --revisit
+  --session runs/euroc_room1.yaml --out runs/euroc_room1_fused_v3 --mode auto --dof 7 --revisit
 
-# Inspect the fused session in Rerun (or CPU-only CLI: ./accord fuse ...)
-./accord view-session runs/euroc_room1_fused
+# Score against ground truth & inspect in Rerun (or render a static preview image)
+./accord score-session runs/euroc_room1_fused_v3 --session runs/euroc_room1.yaml
+./accord view-session runs/euroc_room1_fused_v3
+ACCORD_GPUS=none scripts/docker.sh python3 scripts/render_session_preview.py \
+  --session runs/euroc_room1_fused_v3 --out preview.jpg
 ```
 
 **2. Split a single sequence (e.g., Phone Rig `vio13` with 10 s overlap) into two agents:**

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from ..artifacts import SCHEMA, SCHEMA_VERSION
 from ..geometry import json_safe, tum_line
@@ -112,6 +112,68 @@ def transform_tum_trajectory(src_path, dst_path, T_G_Ai):
             stream.write(tum_line(stamp, pose_global))
 
 
+def transform_tum_trajectory_by_submaps(src_path, dst_path, submap_entries):
+    """Transform a TUM trajectory using time-interpolated per-submap Sim(3) corrections."""
+    corrections_by_time = {}
+    for entry in submap_entries or ():
+        t_val = entry.get('timestamp')
+        if t_val is None or not np.isfinite(float(t_val)):
+            continue
+        T_local = sim3.validate(np.asarray(entry['T_Ai_submap'], float))
+        T_global = sim3.validate(np.asarray(entry['T_G_submap'], float))
+        C = sim3.validate(T_global @ sim3.inverse(T_local))
+        corrections_by_time[float(t_val)] = C
+
+    if not corrections_by_time:
+        raise ValueError('submap_entries contains no timestamped transforms')
+
+    sorted_times = np.array(sorted(corrections_by_time), dtype=float)
+    corr_list = [corrections_by_time[t] for t in sorted_times]
+    if len(sorted_times) == 1:
+        return transform_tum_trajectory(src_path, dst_path, corr_list[0])
+
+    scales = np.array([sim3.scale(C) for C in corr_list], dtype=float)
+    log_scales = np.log(scales)
+    rots = Rotation.from_matrix(np.array([C[:3, :3] / s for C, s in zip(corr_list, scales)], float))
+    trans = np.array([C[:3, 3] for C in corr_list], dtype=float)
+    slerp = Slerp(sorted_times, rots)
+
+    src_path = Path(src_path)
+    dst_path = Path(dst_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for line in src_path.read_text(encoding='utf-8').splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        parts = stripped.split()
+        if len(parts) != 8:
+            continue
+        rows.append((
+            float(parts[0]),
+            np.array([float(parts[1]), float(parts[2]), float(parts[3])], float),
+            np.array([float(parts[4]), float(parts[5]), float(parts[6]), float(parts[7])], float),
+        ))
+
+    if not rows:
+        dst_path.write_text('', encoding='utf-8')
+        return
+
+    stamps = np.array([r[0] for r in rows], dtype=float)
+    clamped = np.clip(stamps, sorted_times[0], sorted_times[-1])
+    R_corr_all = slerp(clamped).as_matrix()
+    s_corr_all = np.exp(np.interp(clamped, sorted_times, log_scales))
+    t_corr_all = np.column_stack([np.interp(clamped, sorted_times, trans[:, d]) for d in range(3)])
+
+    with dst_path.open('w', encoding='utf-8') as stream:
+        for (stamp, p_local, q_local), R_corr, s_corr, t_corr in zip(rows, R_corr_all, s_corr_all, t_corr_all):
+            R_local = Rotation.from_quat(q_local).as_matrix()
+            pose_global = np.eye(4)
+            pose_global[:3, :3] = R_corr @ R_local
+            pose_global[:3, 3] = s_corr * (R_corr @ p_local) + t_corr
+            stream.write(tum_line(stamp, pose_global))
+
+
 def _atomic_write_json(path, payload):
     path = Path(path)
     tmp = path.with_suffix(path.suffix + '.tmp')
@@ -138,6 +200,12 @@ def write_session_outputs(out_dir, session, agent_poses, constraints, global_ind
     _atomic_write_json(poses_path, agent_poses)
     written_files.append(poses_path)
 
+    submaps_by_agent = {}
+    for entry in (global_index.get('submaps') or {}).values():
+        aid = entry.get('agent_id')
+        if aid:
+            submaps_by_agent.setdefault(aid, []).append(entry)
+
     traj_dir = out_dir / 'global_trajectories'
     traj_dir.mkdir(parents=True, exist_ok=True)
     for agent in session.agents:
@@ -152,7 +220,14 @@ def write_session_outputs(out_dir, session, agent_poses, constraints, global_ind
             src_tum = agent.artifact / 'trajectory.tum'
         if src_tum.is_file():
             dst_tum = traj_dir / f'{agent.agent_id}.tum'
-            transform_tum_trajectory(src_tum, dst_tum, T_G_Ai)
+            agent_entries = [
+                e for e in submaps_by_agent.get(agent.agent_id, [])
+                if e.get('timestamp') is not None
+            ]
+            if agent_entries:
+                transform_tum_trajectory_by_submaps(src_tum, dst_tum, agent_entries)
+            else:
+                transform_tum_trajectory(src_tum, dst_tum, T_G_Ai)
             written_files.append(dst_tum)
 
     constraints_path = out_dir / 'constraints.json'

@@ -56,11 +56,11 @@ flowchart TB
 | Local graph export | Export `map/graph.json` (`odometry`, `points`, `scale` edges) | [mapper.py](../src/accord/mapper/mapper.py) |
 | Session validation | Parse `accord.multi_agent` v1 YAML/JSON, support legacy runs | [session.py](../src/accord/multi_agent/session.py) |
 | Shared geometric verifier | XFeat/LighterGlue PnP + 4x4 tile spread + bidirectional Sim(3) check | [matching.py](../src/accord/mapper/matching.py) |
-| Descriptor & VPR retrieval | L2-normalized VLAD-lite / BoW pooling + cross-agent top-K retrieval | [descriptors.py](../src/accord/multi_agent/descriptors.py), [retrieval.py](../src/accord/multi_agent/retrieval.py) |
-| Outlier rejection (PCM) | Pairwise Sim(3) consistency graph + Bron–Kerbosch max clique | [pcm.py](../src/accord/multi_agent/pcm.py), [registration.py](../src/accord/multi_agent/registration.py) |
-| Global Sim(3) pose graph | Connected-component gauge isolation, BFS init, 5-DoF `Graph` / 7-DoF `Sim3Graph` | [graph.py](../src/accord/mapper/graph.py), [global_graph.py](../src/accord/multi_agent/global_graph.py) |
-| Cross-agent fusion & gates | Frame ID namespacing, multi-res revisit, voxel fusion, `report.json` | [revisit.py](../src/accord/mapper/revisit.py), [fusion.py](../src/accord/multi_agent/fusion.py), [report.py](../src/accord/multi_agent/report.py) |
-| CLIs & Rerun viewer | Offline fusion, sequence splitting, multi-agent 3D viewer | [fuse_session.py](../scripts/fuse_session.py), [run_split_multi_agent.py](../scripts/run_split_multi_agent.py), [view_session.py](../scripts/view_session.py) |
+| Descriptor & VPR retrieval | L2-normalized VLAD-lite / BoW pooling + shape-safe cross-agent top-K retrieval | [descriptors.py](../src/accord/multi_agent/descriptors.py), [retrieval.py](../src/accord/multi_agent/retrieval.py) |
+| Outlier rejection & Stage-2 (PCM) | Drift-adaptive loop-cycle PCM (Tomita max clique) + Two-Stage pose-guided spatial refinement | [pcm.py](../src/accord/multi_agent/pcm.py), [registration.py](../src/accord/multi_agent/registration.py) |
+| Global Sim(3) pose graph | Gauge isolation, medoid BFS init, weighted `PointFactor`, `GravityFactor`, & outlier pruning | [graph.py](../src/accord/mapper/graph.py), [global_graph.py](../src/accord/multi_agent/global_graph.py) |
+| Cross-agent fusion & gates | Frame ID namespacing, FOV-culled `Agreement` revisit, weighted voxel fusion, `report.json` | [revisit.py](../src/accord/mapper/revisit.py), [fusion.py](../src/accord/multi_agent/fusion.py), [report.py](../src/accord/multi_agent/report.py) |
+| CLIs, scoring & Rerun visuals | Offline fusion, split runs, `./accord score-session`, Rerun viewer & 3D preview renderer | [fuse_session.py](../scripts/fuse_session.py), [score_session.py](../scripts/score_session.py), [view_session.py](../scripts/view_session.py), [render_session_preview.py](../scripts/render_session_preview.py) |
 | Online ROS 2 coordination | Compact `SubmapSummary` / `AgentCorrection` protocol, `CoordinatorNode` | [protocol.py](../ros2/accord_ros/accord_ros/protocol.py), [coordinator.py](../ros2/accord_ros/accord_ros/coordinator.py), [node.py](../ros2/accord_ros/accord_ros/node.py) |
 
 ## 1. Scope and non-goals
@@ -389,41 +389,39 @@ sequenceDiagram
 - Agents never block local VIO/mapping on coordinator responses and never exchange dense `PointCloud2` clouds over the coordination topic.
 - `AccordNode` enforces monotonic `version` checks when receiving `AgentCorrection` updates and namespaces its TF frames (`<agent_id>/map -> <agent_id>/base_link -> <agent_id>/camera_link`) when `namespace_frames:=true`.
 
-## 10. Experimental results (EuRoC & Phone Rig)
+## 10. Experimental results (EuRoC & Phone Rig: 2, 3, and 4 Agents)
 
-### Phone Rig `vio13` (two-agent 10 s overlap split, 7-DoF + revisit)
+### Multi-scene & multi-agent Rerun visualizations
+
+| 4-agent cross-device `vio11` (`4/4` aligned, `0.229 m` ATE) | 3-agent cross-device `vio13` (`3/3` aligned, `0.507 m` ATE) |
+|---|---|
+| ![4-agent multi-session map on Phone Rig vio11](multi-agent-vio11-4agent.jpg) | ![3-agent cross-device map on Phone Rig vio13](multi-agent-vio13-3agent.jpg) |
+| **2-agent indoor corridors `vio01` (iPhone + Samsung)** | **2-agent EuRoC Room 1 (`V1_01` + `V1_02`, `0.031 m` ATE)** |
+| ![2-agent cross-device map on Phone Rig vio01](multi-agent-vio01-cross-device.jpg) | ![2-agent indoor Vicon room map on EuRoC Room 1](multi-agent-euroc-room1.jpg) |
 
 | Global fused map (`vio13`, 10 s overlap) | Overlap & inter-agent loop constraints |
 |---|---|
 | ![Global fused map on Phone Rig vio13](multi-agent-vio13-overview.jpg) | ![Close-up of 10 s overlap and inter-agent constraints](multi-agent-vio13-overlap.jpg) |
 
-*Agent 1 (`robot_01`, cyan, 88 submaps) and Agent 2 (`robot_02`, orange, 90 submaps) aligned automatically (`6.2 cm` translation RMSE, `1.39°` rotation RMSE, `1,494,617` fused points) with verified `inter_agent` loop edges shown in magenta.*
+### Ground-Truth benchmark summary (`v3` pipeline: `--mode auto --dof 7 --revisit`)
 
-### Benchmark summary across recorded sessions
-
-| Session | Mode / DoF | Registered | Accepted / Candidates | Trans. RMSE (cm) | Rot. RMSE (deg) | Scale (`A2`) | Fused Points |
-|---|---|---:|---:|---:|---:|---:|---:|
-| EuRoC `V1_01` split | `auto` / 5-DoF | 2 / 2 | 164 / 280 | 10.3 | 1.95 | 0.961 | 329,307 |
-| EuRoC `V1_01` + `V1_02` | `auto` / 5-DoF | 2 / 2 | 199 / 460 | 14.3 | 3.30 | 0.992 | 507,424 |
-| EuRoC `V1_01` + `V1_02` | `auto` / 7-DoF | 2 / 2 | 199 / 460 | 9.2 | 1.66 | 0.992 | 467,496 |
-| EuRoC `V1_01` + `V2_01` (4 mo apart) | `auto` / 5-DoF | 2 / 2 | 51 / 460 | 12.6 | 2.09 | 0.943 | 605,915 |
-| Phone Rig `vio13` (10 s overlap) | `auto` / 7-DoF | 2 / 2 | 5 / 440 | 6.2 | 1.39 | 1.046 | 1,494,617 |
-| Disjoint `V1_01` + `beerlab` (negative) | `auto` / 5-DoF | 1 / 2 | 0 / 460 (0% FP) | — | — | — | 326,779 |
-
-```mermaid
-xychart-beta
-    title "Inter-Agent Registration Translation RMSE (cm, lower is better)"
-    x-axis ["V1 split 5DoF", "Room1 5DoF", "Room1 7DoF", "V1+V2 5DoF", "vio13 7DoF"]
-    y-axis "Translation RMSE (cm)" 0 --> 16
-    bar [10.3, 14.3, 9.2, 12.6, 6.2]
-```
+| Session | Agents | Reg. | Accepted / Rejected | Solo ATE (m) | Joint ATE RMSE / Max (m) | Cross-Agent Last (m) | Surface Chamfer / F1@20cm |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| EuRoC `V1_01` + `V1_02` | 2 | 2 / 2 | 352 / 323 | 0.042 / 0.044 | **0.031** / 0.069 | **0.030** | 0.464 m / 0.638 |
+| EuRoC `V1_01` split | 2 | 2 / 2 | 294 / 119 | 0.036 / 0.089 | **0.049** / 0.179 | **0.060** | 0.549 m / 0.556 |
+| Phone Rig `vio01` (iPhone + Samsung) | 2 | 2 / 2 | 80 / 520 | 0.881 / 0.423 | **0.674** / 1.375 | 0.950 | 0.184 m / 0.675 |
+| Phone Rig `vio11` (iPhone + Samsung) | 2 | 2 / 2 | 311 / 546 | 0.277 / 0.284 | **0.236** / 0.498 | **0.249** | 0.178 m / 0.770 |
+| Phone Rig `vio11` (2x iPhone + 2x Samsung) | **4** | **4 / 4** | **491 / 2290** | 0.230–0.242 | **0.229** / 0.555 | **0.322** | 0.174 m / **0.772** |
+| Phone Rig `vio13` (iPhone + Samsung) | 2 | 2 / 2 | 262 / 1081 | 1.157 / 1.544 | **0.511** / 1.146 | **0.541** | **0.168 m / 0.683** |
+| Phone Rig `vio13` (2x iPhone + Samsung) | **3** | **3 / 3** | **252 / 1633** | 0.688 / 0.723 / 1.544 | **0.507** / 1.208 | **0.605** | 0.170 m / 0.680 |
+| Disjoint `V1_01` + `beerlab` (negative) | 2 | 1 / 2 | 0 / 460 (0% FP) | — | — | — | — |
 
 ```mermaid
 xychart-beta
-    title "Inter-Agent Registration Rotation RMSE (deg, lower is better)"
-    x-axis ["V1 split 5DoF", "Room1 5DoF", "Room1 7DoF", "V1+V2 5DoF", "vio13 7DoF"]
-    y-axis "Rotation RMSE (deg)" 0 --> 4
-    bar [1.95, 3.30, 1.66, 2.09, 1.39]
+    title "Phone Rig vio13 Progression: Solo vs v1 vs v2 vs v3 (Joint ATE RMSE m, lower is better)"
+    x-axis ["Solo iPhone", "Solo Samsung", "Cross v1", "Cross v2", "Cross v3 (2-Ag)", "Cross v3 (3-Ag)"]
+    y-axis "Joint ATE RMSE (m)" 0 --> 2.0
+    bar [1.157, 1.544, 1.786, 0.924, 0.511, 0.507]
 ```
 
 ## 11. Backward compatibility

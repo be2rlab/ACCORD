@@ -54,6 +54,7 @@ case "${1:-}" in
   map)          ACCORD_GPUS=none in_image python3 scripts/export_map.py --run "${2:?usage: ./accord map RUN}" "${@:3}" ;;
   fuse)  ACCORD_GPUS=none in_image python3 scripts/fuse_session.py "${@:2}" ;;
   score) score "${2:?usage: ./accord score RUN}" ;;
+  score-session) ACCORD_GPUS=none in_image python3 scripts/score_session.py "${@:2}" ;;
   test)  ACCORD_GPUS=none in_image python3 -m pytest -q "${@:2}" ;;
   shell) in_image ;;
   *) cat >&2 <<'USAGE'
@@ -64,6 +65,7 @@ case "${1:-}" in
 ./accord map RUN [options of scripts/export_map.py]
 ./accord fuse --session SESSION.yaml --out OUT [options of scripts/fuse_session.py]
 ./accord score RUN
+./accord score-session SESSION_OUT [options of scripts/score_session.py]
 ./accord test [options of pytest]
 ./accord shell
 USAGE

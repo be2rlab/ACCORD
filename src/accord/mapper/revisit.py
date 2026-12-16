@@ -81,12 +81,77 @@ def project(i, D, cos_min, step, gate):
     return median, count
 
 
+def _image_bounds_and_fov(depth, K, gate=None):
+    """Return camera-frame AABB bounds, radius, conservative half-FoV, and optional gate-expanded sphere."""
+    h, w = depth.shape
+    K = np.asarray(K, float)
+    K_inv_T = np.linalg.inv(K).T
+    corners = np.array([[0., 0., 1.], [max(w - 1, 0), 0., 1.], [0., max(h - 1, 0), 1.], [max(w - 1, 0), max(h - 1, 0), 1.]]) @ K_inv_T
+    corners /= np.maximum(np.linalg.norm(corners, axis=1, keepdims=True), 1e-12)
+    half_fov = float(np.max(np.arccos(np.clip(corners[:, 2], -1., 1.))))
+
+    v, u = np.nonzero(np.isfinite(depth) & (depth > 0))
+    if not len(u):
+        zero = np.zeros(3, dtype=float)
+        return dict(c_cam=zero, r_cam=0.0, lo_cam=zero, hi_cam=zero, radius=0.0, half_fov=half_fov, has_pts=False)
+    pts = (np.column_stack((u, v, np.ones(len(u)))) @ K_inv_T) * depth[v, u][:, None]
+    lo_cam = pts.min(axis=0)
+    hi_cam = pts.max(axis=0)
+    c_cam = 0.5 * (lo_cam + hi_cam)
+    r_cam = 0.5 * float(np.linalg.norm(hi_cam - lo_cam))
+    radius = float(np.linalg.norm(pts, axis=1).max())
+    out = dict(c_cam=c_cam, r_cam=r_cam, lo_cam=lo_cam, hi_cam=hi_cam, radius=radius, half_fov=half_fov, has_pts=True)
+    if gate is not None:
+        c_ext, r_ext = _expand_bounds(lo_cam, hi_cam, gate)
+        out['c_ext'], out['r_ext'] = c_ext, r_ext
+    return out
+
+
+def _expand_bounds(lo_cam, hi_cam, gate):
+    e_lo, e_hi = float(np.exp(-gate)), float(np.exp(gate))
+    lo_ext = np.minimum(lo_cam * e_lo, lo_cam * e_hi)
+    hi_ext = np.maximum(hi_cam * e_lo, hi_cam * e_hi)
+    return 0.5 * (lo_ext + hi_ext), 0.5 * float(np.linalg.norm(hi_ext - lo_ext))
+
+
 def agreement(D, cfg):
     n = len(D['depth'])
-    cos_min = float(np.cos(np.deg2rad(cfg['revisit_max_angle_deg'])))
+    max_ang_rad = float(np.deg2rad(cfg['revisit_max_angle_deg']))
+    cos_min = float(np.cos(max_ang_rad))
+    step = int(cfg['revisit_step'])
+    gate = float(cfg['revisit_gate_log'])
     median, count = np.full((n, n), np.nan), np.zeros((n, n), np.int32)
+    if n == 0:
+        return median, count
+
+    bounds = [_image_bounds_and_fov(D['depth'][idx], D['K'][idx], gate=gate) for idx in range(n)]
+    has_pts = np.array([b['has_pts'] for b in bounds], dtype=bool)
+    c_src_w = np.array([D['T'][idx][:3, 3] + D['T'][idx][:3, :3] @ bounds[idx]['c_cam'] for idx in range(n)], float)
+    r_src_w = np.array([bounds[idx]['r_cam'] for idx in range(n)], float)
+    c_ext_w = np.array([D['T'][idx][:3, 3] + D['T'][idx][:3, :3] @ bounds[idx].get('c_ext', np.zeros(3)) for idx in range(n)], float)
+    r_ext_w = np.array([bounds[idx].get('r_ext', 0.0) for idx in range(n)], float)
+    half_fovs = np.array([b['half_fov'] for b in bounds], float)
+    z_raw = np.asarray(D['T'][:, :3, 2], float)
+    z_w = z_raw / np.maximum(np.linalg.norm(z_raw, axis=1, keepdims=True), 1e-12)
+    is_array = isinstance(D['depth'], np.ndarray)
+
     for i in range(n):
-        median[i], count[i] = project(i, D, cos_min, int(cfg['revisit_step']), float(cfg['revisit_gate_log']))
+        if not has_pts[i]:
+            continue
+        dist = np.linalg.norm(c_ext_w - c_src_w[i], axis=1)
+        ang_lim = np.minimum(np.pi, half_fovs[i] + half_fovs + max_ang_rad + 0.02)
+        mask = has_pts & (dist <= r_src_w[i] + r_ext_w + 0.05) & ((z_w @ z_w[i]) >= np.cos(ang_lim))
+        mask[i] = True
+        near = np.flatnonzero(mask)
+        if len(near) == n:
+            median[i], count[i] = project(i, D, cos_min, step, gate)
+            continue
+        src_pos = int(np.searchsorted(near, i))
+        depths_near = D['depth'][near] if is_array else [D['depth'][k] for k in near]
+        D_near = dict(depth=depths_near, K=D['K'][near], T=D['T'][near])
+        m_near, c_near = project(src_pos, D_near, cos_min, step, gate)
+        median[i, near] = m_near
+        count[i, near] = c_near
     return median, count
 
 
@@ -130,17 +195,19 @@ def corrections(submaps, poses, scales, cfg):
 
 def prepare(sm, cfg, shrink):
     """A window's images as ``Agreement`` keeps them: the usable depth at 1/``shrink`` of its grid (NaN elsewhere), the
-    intrinsics of that grid, the camera in the window's frame, and the distance of the farthest point at scale 1."""
+    intrinsics of that grid, the camera in the window's frame, and conservative bounds at scale 1."""
     s = int(shrink)
     grid, out = np.diag([1. / s, 1. / s, 1.]), []
     for i in range(len(sm['depth'])):
         ok = usable(sm['depth'][i], cfg, sm['sky'][i] if 'sky' in sm else None, sm['conf'][i])
         depth = np.where(ok, sm['depth'][i], np.nan)[::s, ::s].astype(np.float32)
         K = grid @ np.asarray(sm['intrinsics'][i], float)
-        v, u = np.nonzero(np.isfinite(depth))
-        rays = np.linalg.norm(np.column_stack((u, v, np.ones(len(u)))) @ np.linalg.inv(K).T, axis=1)
-        out.append(dict(depth=depth, K=K, local=np.asarray(sm['poses'][i], float),
-                        radius=float((rays * depth[v, u]).max()) if len(u) else 0.))
+        b = _image_bounds_and_fov(depth, K)
+        out.append(dict(
+            depth=depth, K=K, local=np.asarray(sm['poses'][i], float),
+            radius=b['radius'], c_cam=b['c_cam'], r_cam=b['r_cam'],
+            lo_cam=b['lo_cam'], hi_cam=b['hi_cam'], half_fov=b['half_fov'], has_pts=b['has_pts'],
+        ))
     return out
 
 
@@ -157,10 +224,12 @@ class Agreement:
         the corrections are the same, the pairs it would not count stay unmeasured."""
         self.cfg, self.shrink, self.shared_only = cfg, int(shrink), shared_only
         self.step = max(1, int(cfg['revisit_step']) // self.shrink)
-        self.cos_min = float(np.cos(np.deg2rad(cfg['revisit_max_angle_deg'])))
+        self.max_ang_rad = float(np.deg2rad(cfg['revisit_max_angle_deg']))
+        self.cos_min = float(np.cos(self.max_ang_rad))
         self.gate = float(cfg['revisit_gate_log'])
         self.rows = {}                  # window -> its images' rows, in the order of its images
         self.depth, self.K, self.local, self.radius, self.window = [], [], [], [], []      # by row; depth at scale 1
+        self.c_cam, self.r_cam, self.c_ext, self.r_ext, self.half_fov, self.has_pts = [], [], [], [], [], []
         self.T, self.scale = [], []
         self.median, self.count = np.full((0, 0), np.nan), np.zeros((0, 0), np.int32)
 
@@ -184,6 +253,23 @@ class Agreement:
             self.K.append(image['K'])
             self.local.append(image['local'])
             self.radius.append(image['radius'])
+            if 'c_cam' in image:
+                c_ext, r_ext = _expand_bounds(image['lo_cam'], image['hi_cam'], self.gate)
+                self.c_cam.append(image['c_cam'])
+                self.r_cam.append(image['r_cam'])
+                self.c_ext.append(c_ext)
+                self.r_ext.append(r_ext)
+                self.half_fov.append(image['half_fov'])
+                self.has_pts.append(image['has_pts'])
+            else:
+                rad = float(image['radius'])
+                zero = np.zeros(3, dtype=float)
+                self.c_cam.append(zero)
+                self.r_cam.append(rad)
+                self.c_ext.append(zero)
+                self.r_ext.append(rad * float(np.exp(self.gate)))
+                self.half_fov.append(np.pi)
+                self.has_pts.append(rad > 0.0)
             self.window.append(len(self.rows))
             self.T.append(None)
             self.scale.append(1.)
@@ -204,16 +290,40 @@ class Agreement:
         self.count[np.ix_(rows, others)], self.count[np.ix_(others, rows)] = 0, 0
         if not len(others):
             return
-        centre = np.array([T[:3, 3] for T in self.T])
-        reach = np.asarray(self.radius) * np.asarray(self.scale)
-        gap = np.linalg.norm(centre[others][:, None] - centre[rows][None], axis=2)
-        near = others[(gap <= reach[others][:, None] + reach[rows][None]).any(axis=1)]
-        for r in rows:
-            for k in range(0, len(near), self.CHUNK):
-                self.pair(r, near[k:k + self.CHUNK])
+
+        idx_all = np.concatenate((rows, others))
+        s_all = np.asarray([self.scale[k] for k in idx_all], float)
+        c_src = np.array([self.T[k][:3, 3] + self.T[k][:3, :3] @ (self.scale[k] * self.c_cam[k]) for k in idx_all], float)
+        r_src = np.array([self.scale[k] * self.r_cam[k] for k in idx_all], float)
+        c_ext = np.array([self.T[k][:3, 3] + self.T[k][:3, :3] @ (self.scale[k] * self.c_ext[k]) for k in idx_all], float)
+        r_ext = np.array([self.scale[k] * self.r_ext[k] for k in idx_all], float)
+        fov_all = np.array([self.half_fov[k] for k in idx_all], float)
+        pts_all = np.array([self.has_pts[k] for k in idx_all], bool)
+        z_raw = np.array([self.T[k][:3, 2] for k in idx_all], float)
+        z_all = z_raw / np.maximum(np.linalg.norm(z_raw, axis=1, keepdims=True), 1e-12)
+
+        nr = len(rows)
+        has_r, has_o = pts_all[:nr], pts_all[nr:]
+        fov_cos = np.cos(np.minimum(np.pi, fov_all[:nr, None] + fov_all[None, nr:] + self.max_ang_rad + 0.02))
+        ang_ok = (z_all[:nr] @ z_all[nr:].T) >= fov_cos
+        pts_ok = has_r[:, None] & has_o[None, :] & ang_ok
+
+        # Directional visibility matrix: row -> other (source=row, target=other), and other -> row.
+        dist_ro = np.linalg.norm(c_src[:nr, None, :] - c_ext[None, nr:, :], axis=2)
+        fwd_ok = pts_ok & (dist_ro <= r_src[:nr, None] + r_ext[None, nr:] + 0.05)
+        dist_or = np.linalg.norm(c_src[None, nr:, :] - c_ext[:nr, None, :], axis=2)
+        rev_ok = pts_ok & (dist_or <= r_src[None, nr:] + r_ext[:nr, None] + 0.05)
+
+        for idx_r, r in enumerate(rows):
+            near_r = others[fwd_ok[idx_r]]
+            for k in range(0, len(near_r), self.CHUNK):
+                self.pair(r, near_r[k:k + self.CHUNK])
         need = int(self.cfg['revisit_min_shared'])
-        for j in near:
-            targets = rows[self.count[rows, j] >= need] if self.shared_only else rows
+        for idx_o, j in enumerate(others):
+            if self.shared_only:
+                targets = rows[rev_ok[:, idx_o] & (self.count[rows, j] >= need)]
+            else:
+                targets = rows[rev_ok[:, idx_o]]
             if len(targets):
                 self.pair(j, targets)
 

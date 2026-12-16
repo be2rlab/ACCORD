@@ -7,7 +7,7 @@ import json
 import numpy as np
 
 from ..mapper import sim3
-from ..mapper.graph import Graph, PointFactor, PoseFactor, ScaleFactor, Sim3Graph
+from ..mapper.graph import Graph, GravityFactor, PointFactor, PoseFactor, ScaleFactor, Sim3Graph, UP
 
 DEFAULT_GRAPH_CFG = {
     'odometry_sigma_floor_m': 0.02,
@@ -19,6 +19,7 @@ DEFAULT_GRAPH_CFG = {
     'sparse_sigma_lateral': 0.01,
     'scale_sigma_log': 0.03,
     'anchor_graph_sigma': 0.01,
+    'gravity_prior_deg': 2.0,
     'loop_sigma_m': 0.25,
     'loop_sigma_deg': 5.0,
     'loop_scale_relative_error': 0.10,
@@ -207,6 +208,13 @@ class GlobalGraph:
 
         points_a = constraint.get('points_a')
         points_b = constraint.get('points_b')
+        conf = float(constraint.get('confidence', 0.0) or 0.0)
+        inliers = int(constraint.get('inliers', 0) or 0)
+        point_weight = (
+            float(np.clip(0.5 + 1.5 * conf, 0.5, 2.0) * np.clip(np.sqrt(inliers / 100.0), 0.5, 2.5))
+            if inliers > 0 and conf > 0.0
+            else 1.0
+        )
         added_pose = False
         if points_a is not None and points_b is not None and len(points_a) > 0:
             pa = np.asarray(points_a, float)
@@ -221,6 +229,7 @@ class GlobalGraph:
                 'points_a': pa,
                 'points_b': pb,
                 'T_source_target': T,
+                'weight': point_weight,
             })
             added_pose = True
 
@@ -260,11 +269,20 @@ class GlobalGraph:
                     sigma=self.cfg['sparse_sigma_m'],
                     sigma_radial=self.cfg['sparse_sigma_radial'],
                     sigma_lateral=self.cfg['sparse_sigma_lateral'],
+                    weight=float(edge.get('weight', 1.0)),
                 ))
             elif kind == 'scale':
                 graph.add(ScaleFactor(edge['a'], edge['b'], edge['log_ratio'], edge['sigma_log']))
             else:
                 graph.add(PoseFactor(edge['a'], edge['b'], edge['measurement'], edge['sigmas']))
+        gravity_deg = self.cfg.get('gravity_prior_deg')
+        if dof == 7 and gravity_deg is not None and float(gravity_deg) > 0.0:
+            sigma_rad = float(np.radians(float(gravity_deg)))
+            for key in keys:
+                if key == gauge_node:
+                    continue
+                r_loc = sim3.pose(self.nodes[key]['local_pose'])[:3, :3]
+                graph.add(GravityFactor(key, r_loc.T @ UP, sigma_rad))
         return graph
 
     def _edge_residuals(self):
@@ -289,8 +307,8 @@ class GlobalGraph:
             'scale_log_rmse': float(np.sqrt(np.mean(np.square(scale_errors)))) if scale_errors else None,
         }
 
-    def initialize_from_constraints(self, reference_agent_id, prior_agents=None):
-        """Propagate initial Sim(3) agent transforms via BFS over inter-agent edges before optimization."""
+    def initialize_from_constraints(self, reference_agent_id, prior_agents=None, dof=5):
+        """Propagate initial Sim(3) agent transforms via medoid-selected BFS over inter-agent edges."""
         initialized = {reference_agent_id}
         if prior_agents:
             initialized.update(aid for aid in prior_agents if self.agent_nodes.get(aid))
@@ -302,6 +320,7 @@ class GlobalGraph:
         )
         while queue:
             cur_agent = queue.pop(0)
+            candidates_by_agent = {}
             for edge in inter_edges:
                 a_agent, _ = split_global_id(edge['a'])
                 b_agent, _ = split_global_id(edge['b'])
@@ -309,20 +328,123 @@ class GlobalGraph:
                     T_G_u = self.nodes[edge['a']]['global_pose']
                     T_B_v = self.nodes[edge['b']]['local_pose']
                     T_G_v = T_G_u @ sim3.validate(edge['T_source_target'])
-                    T_G_B = sim3.validate(T_G_v @ sim3.inverse(T_B_v))
-                    for gid in self.agent_nodes[b_agent]:
-                        self.nodes[gid]['global_pose'] = sim3.validate(T_G_B @ self.nodes[gid]['local_pose'])
-                    initialized.add(b_agent)
-                    queue.append(b_agent)
+                    T_cand = sim3.validate(T_G_v @ sim3.inverse(T_B_v))
+                    candidates_by_agent.setdefault(b_agent, []).append((edge, T_cand))
                 elif b_agent == cur_agent and a_agent not in initialized:
                     T_G_v = self.nodes[edge['b']]['global_pose']
                     T_A_u = self.nodes[edge['a']]['local_pose']
                     T_G_u = T_G_v @ sim3.inverse(sim3.validate(edge['T_source_target']))
-                    T_G_A = sim3.validate(T_G_u @ sim3.inverse(T_A_u))
-                    for gid in self.agent_nodes[a_agent]:
-                        self.nodes[gid]['global_pose'] = sim3.validate(T_G_A @ self.nodes[gid]['local_pose'])
-                    initialized.add(a_agent)
-                    queue.append(a_agent)
+                    T_cand = sim3.validate(T_G_u @ sim3.inverse(T_A_u))
+                    candidates_by_agent.setdefault(a_agent, []).append((edge, T_cand))
+
+            for other_agent in sorted(candidates_by_agent):
+                cand_list = candidates_by_agent[other_agent]
+                if len(cand_list) == 1:
+                    T_best = cand_list[0][1]
+                else:
+                    T_inv = [sim3.inverse(t) for _, t in cand_list]
+                    best_key = None
+                    T_best = cand_list[0][1]
+                    for i, (edge_i, T_i) in enumerate(cand_list):
+                        dist_sum = 0.0
+                        for j in range(len(cand_list)):
+                            if i == j:
+                                continue
+                            delta = sim3.log(T_inv[i] @ cand_list[j][1])
+                            dist_sum += (
+                                float(np.linalg.norm(delta[:3])) / 0.5
+                                + float(np.degrees(np.linalg.norm(delta[3:6]))) / 5.0
+                                + float(abs(delta[6])) / 0.05
+                            )
+                        key = (
+                            round(dist_sum, 9),
+                            -float(edge_i.get('weight', 1.0)),
+                            edge_i['a'],
+                            edge_i['b'],
+                            edge_i['content_hash'],
+                        )
+                        if best_key is None or key < best_key:
+                            best_key = key
+                            T_best = T_i
+
+                if dof == 5:
+                    rot = sim3.pose(T_best)[:3, :3]
+                    yaw = float(np.arctan2(rot[1, 0], rot[0, 0]))
+                    scale = sim3.scale(T_best)
+                    T_yaw = np.eye(4)
+                    T_yaw[:3, :3] = scale * sim3.exp(np.r_[0., 0., 0., UP * yaw, 0.])[:3, :3]
+                    T_yaw[:3, 3] = T_best[:3, 3]
+                    T_best = sim3.validate(T_yaw)
+
+                for gid in self.agent_nodes[other_agent]:
+                    self.nodes[gid]['global_pose'] = sim3.validate(T_best @ self.nodes[gid]['local_pose'])
+                initialized.add(other_agent)
+                queue.append(other_agent)
+
+    def _connected_to_gauge(self, gauge_node, edges):
+        neighbours = {k: set() for k in self.nodes}
+        for edge in edges:
+            if edge['kind'] in ('points', 'odometry'):
+                neighbours[edge['a']].add(edge['b'])
+                neighbours[edge['b']].add(edge['a'])
+        reached, stack = {gauge_node}, [gauge_node]
+        while stack:
+            cur = stack.pop()
+            for nxt in neighbours[cur] - reached:
+                reached.add(nxt)
+                stack.append(nxt)
+        return reached
+
+    def prune_outlier_inter_agent_edges(
+        self,
+        reference_agent_id,
+        max_translation_m=0.8,
+        max_rotation_deg=15.0,
+        max_log_scale=0.25,
+    ):
+        """Remove solved inter-agent constraints whose residuals exceed thresholds without disconnecting agents."""
+        ref_nodes = self.agent_nodes.get(reference_agent_id) or []
+        if not ref_nodes:
+            return []
+        gauge_node = ref_nodes[0]
+        connected_before = self._connected_to_gauge(gauge_node, self.edges)
+
+        offending = {}
+        for edge in self.edges:
+            if edge['provenance'] != 'inter_agent' or 'T_source_target' not in edge:
+                continue
+            a_pose = self.nodes[edge['a']]['global_pose']
+            b_pose = self.nodes[edge['b']]['global_pose']
+            expected = sim3.validate(edge['T_source_target'])
+            delta = sim3.log(sim3.inverse(expected) @ (sim3.inverse(a_pose) @ b_pose))
+            t_err = float(np.linalg.norm(delta[:3]))
+            r_err = float(np.degrees(np.linalg.norm(delta[3:6])))
+            s_err = float(abs(delta[6]))
+            if t_err > max_translation_m or r_err > max_rotation_deg or s_err > max_log_scale:
+                score = (
+                    t_err / max(max_translation_m, 1e-6)
+                    + r_err / max(max_rotation_deg, 1e-6)
+                    + s_err / max(max_log_scale, 1e-6)
+                )
+                pair = (edge['a'], edge['b'])
+                if pair not in offending or score > offending[pair]:
+                    offending[pair] = score
+
+        if not offending:
+            return []
+
+        remaining = list(self.edges)
+        pruned = []
+        for pair, _ in sorted(offending.items(), key=lambda kv: (-kv[1], kv[0])):
+            trial = [e for e in remaining if not (e['provenance'] == 'inter_agent' and (e['a'], e['b']) == pair)]
+            if self._connected_to_gauge(gauge_node, trial) == connected_before:
+                remaining = trial
+                pruned.append(pair)
+
+        if pruned:
+            self.edges = remaining
+            self._edge_keys = {(e['a'], e['b'], e['kind'], e['provenance'], e['content_hash']) for e in remaining}
+        return pruned
 
     def solve(self, reference_agent_id, dof=5, max_iterations=25, prior_agents=None):
         """Solve the connected component rooted at ``reference_agent_id``'s fixed gauge."""
@@ -332,7 +454,7 @@ class GlobalGraph:
         if not ref_nodes:
             raise ValueError(f'no valid global gauge for reference agent {reference_agent_id!r}')
         gauge_node = ref_nodes[0]
-        self.initialize_from_constraints(reference_agent_id, prior_agents=prior_agents)
+        self.initialize_from_constraints(reference_agent_id, prior_agents=prior_agents, dof=dof)
 
         all_keys = sorted(self.nodes)
         sorted_edges = sorted(

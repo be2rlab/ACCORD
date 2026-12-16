@@ -27,6 +27,13 @@ def retrieve_candidates(
         if not submaps_a:
             continue
         vecs_a = [np.asarray(agent_descriptors[agent_a][sid]['global_descriptor'], dtype=np.float32) for sid in submaps_a]
+        nonempty_a = [v.shape for v in vecs_a if np.any(v != 0)]
+        shape_a = nonempty_a[0] if nonempty_a else vecs_a[0].shape
+        valid_a = [(submaps_a[i], v) for i, v in enumerate(vecs_a) if v.shape == shape_a]
+        if not valid_a:
+            continue
+        valid_sids_a = [sid for sid, _ in valid_a]
+        mat_a = np.stack([v for _, v in valid_a])
 
         for idx_b in range(idx_a + 1, len(agent_ids)):
             agent_b = agent_ids[idx_b]
@@ -34,10 +41,16 @@ def retrieve_candidates(
             if not submaps_b:
                 continue
             vecs_b = [np.asarray(agent_descriptors[agent_b][sid]['global_descriptor'], dtype=np.float32) for sid in submaps_b]
-            if vecs_a[0].shape != vecs_b[0].shape:
+            nonempty_b = [v.shape for v in vecs_b if np.any(v != 0)]
+            shape_b = nonempty_b[0] if nonempty_b else vecs_b[0].shape
+            if shape_a != shape_b:
                 continue
+            valid_b = [(submaps_b[j], v) for j, v in enumerate(vecs_b) if v.shape == shape_b]
+            if not valid_b:
+                continue
+            valid_sids_b = [sid for sid, _ in valid_b]
 
-            mat = np.stack(vecs_a) @ np.stack(vecs_b).T
+            mat = mat_a @ np.stack([v for _, v in valid_b]).T
             prior_a = (initial_placements or {}).get(agent_a)
             prior_b = (initial_placements or {}).get(agent_b)
             use_prior_gate = (
@@ -48,7 +61,7 @@ def retrieve_candidates(
             )
 
             pair_candidates = []
-            for i, sid_a in enumerate(submaps_a):
+            for i, sid_a in enumerate(valid_sids_a):
                 row = mat[i]
                 order = np.argsort(-row, kind='mergesort')
                 kept_for_i = 0
@@ -56,7 +69,7 @@ def retrieve_candidates(
                     sim = float(row[j])
                     if sim < min_sim:
                         break
-                    sid_b = submaps_b[int(j)]
+                    sid_b = valid_sids_b[int(j)]
                     if use_prior_gate:
                         pa = (prior_a @ poses_by_agent[agent_a][sid_a])[:3, 3]
                         pb = (prior_b @ poses_by_agent[agent_b][sid_b])[:3, 3]

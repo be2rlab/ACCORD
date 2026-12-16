@@ -131,3 +131,102 @@ def test_fuse_session_with_revisit_and_view_session_scene(tmp_path):
     rrd_path = tmp_path / 'session.rrd'
     assert view_session.main(['--session', str(out), '--save', str(rrd_path)]) == 0
     assert rrd_path.is_file() and rrd_path.stat().st_size > 0
+
+
+def test_weighted_fuse_map_and_revisit_frame_rejection(tmp_path):
+    from accord.mapper.fusion import fuse_map
+
+    # 1. Weighted voxel fusion favors closer / higher-confidence observation over noisy far observation.
+    K = np.array([[100.0, 0.0, 32.0], [0.0, 100.0, 32.0], [0.0, 0.0, 1.0]])
+    sm_near = {
+        'id': 'a/0',
+        'frame_ids': ['a/0'],
+        'depth': np.full((1, 64, 64), 1.0, dtype=np.float32),
+        'conf': np.full((1, 64, 64), 2.0, dtype=np.float32),
+        'rgb': np.full((1, 64, 64, 3), 200, dtype=np.uint8),
+        'intrinsics': K[None],
+        'poses': np.eye(4)[None],
+    }
+    K_far = np.array([[500.0, 0.0, 32.0], [0.0, 500.0, 32.0], [0.0, 0.0, 1.0]])
+    T_far = np.eye(4)
+    T_far[2, 3] = -4.0  # 5m away looking at the same z=1.0 plane (with +0.02m z bias inside same voxels)
+    sm_far = {
+        'id': 'b/0',
+        'frame_ids': ['b/0'],
+        'depth': np.full((1, 64, 64), 5.02, dtype=np.float32),
+        'conf': np.full((1, 64, 64), 0.25, dtype=np.float32),
+        'rgb': np.full((1, 64, 64, 3), 50, dtype=np.uint8),
+        'intrinsics': K_far[None],
+        'poses': np.eye(4)[None],
+    }
+    nodes = {'a/0': np.eye(4), 'b/0': T_far}
+    xyz_w, _ = fuse_map([sm_near, sm_far], nodes, voxel_size=0.1, pixel_step=8, weighted=True)
+    xyz_u, _ = fuse_map([sm_near, sm_far], nodes, voxel_size=0.1, pixel_step=8, weighted=False)
+    # Near center point has z=1.000 vs far bias z=1.020 -> weighted average is much closer to 1.000 than unweighted ~1.010.
+    assert abs(np.mean(xyz_w[:, 2]) - 1.0) < 0.002
+    assert abs(np.mean(xyz_u[:, 2]) - 1.0) > 0.008
+
+    # 2. Exclude conflicting frame in offline session fusion with revisit_correction=True.
+    # Build 3 agents viewing the same wall at z=2.0 m, with agent_3 having severe scale corruption (+0.4 log).
+    shape = (160, 240)
+    K_r = np.array([[120.0, 0.0, 120.0], [0.0, 120.0, 80.0], [0.0, 0.0, 1.0]])
+    agents_yaml = []
+    init_place = {}
+    for idx, (err, sx) in enumerate(((0.0, 0.0), (0.0, 0.04), (0.40, 0.08))):
+        aid = f'robot_0{idx + 1}'
+        rid = f'run_0{idx + 1}'
+        run = tmp_path / rid
+        (run / 'map' / 'submaps').mkdir(parents=True)
+        local = np.tile(np.eye(4), (2, 1, 1))
+        local[1, 0, 3] = 0.02
+        np.savez_compressed(
+            run / 'map' / 'submaps' / '000000.npz',
+            depth=np.full((2, *shape), 2.0 * np.exp(err), dtype=np.float32),
+            conf=np.ones((2, *shape), dtype=np.float32),
+            rgb=np.full((2, *shape, 3), 120, dtype=np.uint8),
+            intrinsics=np.tile(K_r, (2, 1, 1)),
+            poses=local,
+        )
+        (run / 'map' / 'map_index.json').write_text(json.dumps({
+            'submaps': {
+                '000000': {
+                    'file': 'submaps/000000.npz',
+                    'frame_ids': ['1000000000', '1500000000'],
+                    'center': 0,
+                    'timestamp': 1.0,
+                    'scale': 1.0,
+                    'T_odom_submap': np.eye(4).tolist(),
+                    'T_map_submap': np.eye(4).tolist(),
+                }
+            },
+            'last_sensor_time': 1.5,
+        }), encoding='utf-8')
+        (run / 'run.json').write_text(json.dumps({
+            'state': 'completed',
+            'poses': 2,
+            'config': {'mapping': {'voxel_m': 0.02, 'pixel_step': 4, 'revisit_min_shared': 100, 'revisit_reject_log': 0.15}},
+        }), encoding='utf-8')
+        (run / 'events.jsonl').write_text('{"kind":"done"}\n', encoding='utf-8')
+        tum_text = tum_line(1.0, np.eye(4)) + tum_line(1.5, local[1])
+        for name in ('trajectory.tum', 'camera_trajectory.tum', 'map_trajectory.tum', 'map_trajectory_final.tum'):
+            (run / name).write_text(tum_text, encoding='utf-8')
+        write_manifest(run, aid, rid, 'revisit_reject_sess', 'completed')
+        agents_yaml.append({
+            'agent_id': aid, 'run_id': rid, 'artifact': str(run),
+            'coordinate_frame': f'odom_{aid}', 'time_unit': 'ns', 'length_unit': 'm', 'handedness': 'right',
+        })
+        if idx > 0:
+            T_p = np.eye(4)
+            T_p[0, 3] = sx
+            init_place[aid] = {'transform': T_p.tolist(), 'type': 'se3', 'source': 'user'}
+
+    sess_yaml = tmp_path / 'reject_sess.yaml'
+    sess_yaml.write_text(yaml.safe_dump({
+        'schema': 'accord.multi_agent', 'schema_version': 1, 'session_id': 'revisit_reject_sess',
+        'reference_agent_id': 'robot_01', 'agents': agents_yaml, 'initial_placement': init_place,
+    }), encoding='utf-8')
+    out = tmp_path / 'reject_out'
+    report = fuse_session(sess_yaml, out, mode='prior', revisit_correction=True)
+    assert report['passed'] is True
+    assert report['revisit_stats']['rejected_frames'] >= 2
+    assert report['per_agent_points'].get('robot_03', 0) == 0

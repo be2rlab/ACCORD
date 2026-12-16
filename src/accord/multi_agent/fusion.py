@@ -9,8 +9,9 @@ import numpy as np
 from ..mapper import revisit, sim3
 from ..mapper.features import Features
 from ..mapper.fusion import fuse_map, owners, world_points
+from .descriptors import load_or_extract_agent_descriptors
 from .global_graph import GlobalGraph
-from .registration import find_inter_agent_constraints
+from .registration import find_inter_agent_constraints, find_pose_guided_constraints
 from .report import evaluate_quality_gates, write_session_outputs
 from .session import SessionSpec, load_session
 
@@ -80,11 +81,13 @@ def _default_fusion_params(loaded_agents, voxel_m, pixel_step):
     return float(resolved_voxel), int(resolved_step)
 
 
-def _count_agent_raw_points(placed_submaps, global_nodes, pixel_step):
+def _count_agent_raw_points(placed_submaps, global_nodes, pixel_step, exclude_frames=None, max_depth_m=None):
     counts = {}
     for m, i in owners(placed_submaps):
         sm = placed_submaps[m]
-        xyz, _ = world_points(sm, i, global_nodes[sm['id']], pixel_step=pixel_step)
+        if exclude_frames and (sm['id'], i) in exclude_frames:
+            continue
+        xyz, _ = world_points(sm, i, global_nodes[sm['id']], pixel_step=pixel_step, max_depth_m=max_depth_m)
         valid = np.isfinite(xyz).all(axis=1)
         aid = sm['agent_id']
         counts[aid] = counts.get(aid, 0) + int(valid.sum())
@@ -162,7 +165,32 @@ def fuse_session(
     if mode in ('auto', 'hybrid') and len(session.agents) > 1:
         active_matcher = matcher if matcher is not None else Features(mapping_cfg)
         local_poses = {aid: data['local_poses'] for aid, data in loaded.items()}
+        paths_by_agent = {}
+        for aid, gids in graph.agent_nodes.items():
+            raw_paths = [float(graph.nodes[gid].get('path_m', 0.0)) for gid in gids]
+            if any(p > 0.0 for p in raw_paths):
+                paths_by_agent[aid] = {
+                    graph.nodes[gid]['submap_id']: float(graph.nodes[gid].get('path_m', 0.0))
+                    for gid in gids
+                }
+            else:
+                cum = 0.0
+                prev_t = None
+                agent_paths = {}
+                for gid in gids:
+                    t_vec = np.asarray(graph.nodes[gid]['local_pose'], float)[:3, 3]
+                    if prev_t is not None:
+                        cum += float(np.linalg.norm(t_vec - prev_t))
+                    prev_t = t_vec
+                    agent_paths[graph.nodes[gid]['submap_id']] = cum
+                paths_by_agent[aid] = agent_paths
         cache_dir = out_dir / '.descriptor_cache'
+        descriptors = {
+            agent.agent_id: load_or_extract_agent_descriptors(
+                agent.artifact, agent.agent_id, active_matcher, mapping_cfg, cache_dir=cache_dir
+            )
+            for agent in session.agents
+        }
         reg_result = find_inter_agent_constraints(
             session.agents,
             local_poses,
@@ -171,11 +199,79 @@ def fuse_session(
             initial_placements=initial_placements_map if mode == 'hybrid' else None,
             mode=mode,
             cache_dir=cache_dir,
+            paths_by_agent=paths_by_agent,
+            descriptors=descriptors,
         )
         for constraint in reg_result['accepted']:
             graph.add_inter_agent_constraint(constraint)
 
     solve_result = graph.solve(ref_id, dof=dof, prior_agents=prior_agents)
+
+    if mode in ('auto', 'hybrid') and len(session.agents) > 1 and bool(mapping_cfg.get('enable_pose_guided_stage2', True)):
+        def _prune_outliers():
+            nonlocal solve_result
+            pruned = graph.prune_outlier_inter_agent_edges(
+                ref_id,
+                max_translation_m=float(mapping_cfg.get('prune_max_translation_m', 0.8)),
+                max_rotation_deg=float(mapping_cfg.get('prune_max_rotation_deg', 15.0)),
+                max_log_scale=float(mapping_cfg.get('prune_max_log_scale', 0.25)),
+            )
+            if not pruned:
+                return
+            pruned_set = set(pruned)
+            kept = []
+            for rec in reg_result['accepted']:
+                if (rec['source'], rec['target']) in pruned_set:
+                    rej_rec = {k: v for k, v in rec.items() if k not in ('points_a', 'points_b')}
+                    rej_rec['status'] = 'rejected'
+                    rej_rec['reason'] = 'graph_residual_outlier'
+                    reg_result['rejected'].append(rej_rec)
+                else:
+                    kept.append(rec)
+            reg_result['accepted'] = kept
+            solve_result = graph.solve(ref_id, dof=dof, prior_agents=prior_agents)
+
+        stage2_passes = (
+            dict(max_distance_m=5.0, max_angle_deg=55.0, top_k=3, max_translation_m=4.0, max_rotation_deg=25.0, max_log_scale=0.15),
+            dict(max_distance_m=3.0, max_angle_deg=45.0, top_k=2, max_translation_m=1.5, max_rotation_deg=15.0, max_log_scale=0.12),
+        )
+        for pass_idx, pass_cfg in enumerate(stage2_passes):
+            reg_agents = [aid for aid, info in solve_result['agent_results'].items() if info['registered']]
+            if len(reg_agents) < 2:
+                break
+            global_poses_by_agent = {
+                aid: {graph.nodes[gid]['submap_id']: graph.nodes[gid]['global_pose'] for gid in graph.agent_nodes[aid]}
+                for aid in reg_agents
+            }
+            s2 = find_pose_guided_constraints(
+                session.agents,
+                global_poses_by_agent,
+                local_poses,
+                paths_by_agent,
+                descriptors,
+                active_matcher,
+                mapping_cfg,
+                reg_result['accepted'],
+                reg_result['rejected'],
+                **pass_cfg,
+            )
+            reg_result['candidates'] += int(s2['candidates'])
+            reclaimed = s2['reclaimed_pairs']
+            if reclaimed:
+                reg_result['rejected'] = [
+                    r for r in reg_result['rejected']
+                    if (r['agent_a'], r['submap_a'], r['agent_b'], r['submap_b']) not in reclaimed
+                ]
+            reg_result['rejected'].extend(s2['rejected'])
+            if s2['accepted']:
+                reg_result['accepted'].extend(s2['accepted'])
+                for constraint in s2['accepted']:
+                    graph.add_inter_agent_constraint(constraint)
+                solve_result = graph.solve(ref_id, dof=dof, prior_agents=prior_agents)
+                _prune_outliers()
+            elif pass_idx == 0:
+                break
+
     gauge_node = solve_result['gauge_node']
 
     agent_results = {}
@@ -223,30 +319,67 @@ def fuse_session(
                 global_submap_index[placed_sm['id']] = dict(
                     agent_id=aid,
                     local_submap_id=sm['local_id'],
+                    timestamp=float(node_info.get('t', 0.0)),
                     frame_ids=placed_sm['frame_ids'],
                     T_Ai_submap=T_Ai_submap.tolist(),
                     T_G_submap=T_G_placed.tolist(),
                 )
 
     revisit_stats = None
+    rejected_frames = set()
     if revisit_correction and placed_submaps:
         revisit_cfg = dict(DEFAULT_REVISIT_CFG, **mapping_cfg)
-        placed_list = [global_nodes[sm['id']] for sm in placed_submaps]
-        applied, revisit_stats = revisit.corrections(
-            placed_submaps,
-            [sim3.pose(T) for T in placed_list],
-            [sim3.scale(T) for T in placed_list],
-            revisit_cfg,
+        shrink = max(1, int(revisit_cfg.get('revisit_shrink', 2)))
+        if any(min(sm['depth'].shape[1:]) < 80 for sm in placed_submaps):
+            shrink = 1
+        agr = revisit.Agreement(revisit_cfg, shrink=shrink, shared_only=True)
+        for sm in placed_submaps:
+            T = global_nodes[sm['id']]
+            agr.place(sm['id'], sim3.pose(T), sim3.scale(T), sm)
+        corr_map = agr.corrections()
+        all_c, all_deg = [], []
+        for sm in placed_submaps:
+            c_sm, deg_sm = corr_map[sm['id']]
+            sm['log_corrections'] = c_sm
+            all_c.append(c_sm)
+            all_deg.append(deg_sm)
+        c_cat = np.concatenate(all_c)
+        deg_cat = np.concatenate(all_deg)
+        cand_rejected = agr.rejected(float(revisit_cfg.get('revisit_reject_log', 0.25)))
+        total_frames = sum(len(sm['depth']) for sm in placed_submaps)
+        if cand_rejected and len(cand_rejected) < total_frames:
+            rejected_frames = cand_rejected
+        revisit_stats = dict(
+            images=int(len(c_cat)),
+            with_pairs=float(np.mean(deg_cat > 0)),
+            pairs_per_image_median=float(np.median(deg_cat[deg_cat > 0])) if (deg_cat > 0).any() else 0.,
+            correction_abs_median=float(np.median(np.abs(c_cat))),
+            correction_abs_max=float(np.abs(c_cat).max()),
+            rejected_frames=int(len(rejected_frames)),
         )
-        for sm, corr in zip(placed_submaps, applied):
-            sm['log_corrections'] = corr
 
-    raw_points_by_agent = _count_agent_raw_points(placed_submaps, global_nodes, resolved_step) if placed_submaps else {}
+    fuse_max_depth = mapping_cfg.get('fuse_depth_max_m')
+    fuse_weighted = bool(mapping_cfg.get('fuse_weighted', True))
+    raw_points_by_agent = (
+        _count_agent_raw_points(
+            placed_submaps, global_nodes, resolved_step, exclude_frames=rejected_frames, max_depth_m=fuse_max_depth
+        )
+        if placed_submaps
+        else {}
+    )
     xyz, rgb = (None, None)
     fusion_error = None
     if placed_submaps:
         try:
-            xyz, rgb = fuse_map(placed_submaps, global_nodes, voxel_size=resolved_voxel, pixel_step=resolved_step)
+            xyz, rgb = fuse_map(
+                placed_submaps,
+                global_nodes,
+                voxel_size=resolved_voxel,
+                pixel_step=resolved_step,
+                exclude_frames=rejected_frames,
+                max_depth_m=fuse_max_depth,
+                weighted=fuse_weighted,
+            )
         except ValueError as exc:
             fusion_error = str(exc)
 

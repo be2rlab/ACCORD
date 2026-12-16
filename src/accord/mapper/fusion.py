@@ -5,13 +5,16 @@ import numpy as np
 from . import sim3
 
 
-def world_points(sm, index, node, pixel_step=2):
+def world_points(sm, index, node, pixel_step=2, max_depth_m=None, return_weights=False):
     depth = sm['depth'][index]
     v, u = np.mgrid[0:depth.shape[0]:pixel_step, 0:depth.shape[1]:pixel_step]
     z = depth[v, u].astype(float)
     if 'log_corrections' in sm:         # the agreement correction of each image, when the map carries one (revisit.py)
         z = z * float(np.exp(-sm['log_corrections'][index]))
+    scale_node = sim3.scale(node)
     valid = np.isfinite(z) & (z > 0)
+    if max_depth_m is not None:
+        valid &= (z * scale_node) <= float(max_depth_m)
     if 'valid' in sm:
         valid &= sm['valid'][index][v, u]
     c = sm['conf'][index][v, u]
@@ -20,10 +23,14 @@ def world_points(sm, index, node, pixel_step=2):
         valid &= ~sm['sky'][index][v, u].astype(bool)
     pixels = np.column_stack((u[valid], v[valid], np.ones(valid.sum())))
     xyz = (pixels @ np.linalg.inv(sm['intrinsics'][index]).T) * z[valid, None]
-    xyz = xyz * sim3.scale(node)
+    xyz = xyz * scale_node
     transform = sim3.pose(node) @ sm['poses'][index]
     xyz = xyz @ transform[:3, :3].T + transform[:3, 3]
-    return xyz, np.clip(sm['rgb'][index][v[valid], u[valid]], 0, 255).astype(np.uint8)
+    rgb = np.clip(sm['rgb'][index][v[valid], u[valid]], 0, 255).astype(np.uint8)
+    if return_weights:
+        w = np.clip(c[valid], 1e-3, None) / np.maximum(z[valid] * scale_node, 0.5) ** 2
+        return xyz, rgb, w.astype(float)
+    return xyz, rgb
 
 
 def reduce_voxels(keys, values):
@@ -49,16 +56,27 @@ def owners(submaps):
     return [(m, i) for _, m, i in best.values()]
 
 
-def fuse_map(submaps, nodes, voxel_size=.04, pixel_step=4):
+def fuse_map(submaps, nodes, voxel_size=.04, pixel_step=4, exclude_frames=None, max_depth_m=None, weighted=False):
     levels = []         # merged pairwise, so the whole map is not sorted again for every image
     for m, i in owners(submaps):
         sm = submaps[m]
-        xyz, rgb = world_points(sm, i, nodes[sm['id']], pixel_step)
-        good = np.isfinite(xyz).all(axis=1)
-        xyz, rgb = xyz[good], rgb[good]
+        if exclude_frames and (sm['id'], i) in exclude_frames:
+            continue
+        if weighted:
+            xyz, rgb, w = world_points(sm, i, nodes[sm['id']], pixel_step, max_depth_m=max_depth_m, return_weights=True)
+            good = np.isfinite(xyz).all(axis=1) & np.isfinite(w) & (w > 0)
+            xyz, rgb, w = xyz[good], rgb[good], w[good]
+        else:
+            xyz, rgb = world_points(sm, i, nodes[sm['id']], pixel_step, max_depth_m=max_depth_m)
+            good = np.isfinite(xyz).all(axis=1)
+            xyz, rgb = xyz[good], rgb[good]
+            w = np.ones(len(xyz))
         if not len(xyz):
             continue
-        chunk = reduce_voxels(np.floor(xyz / voxel_size).astype(np.int64), np.column_stack((xyz, rgb, np.ones(len(xyz)))))
+        chunk = reduce_voxels(
+            np.floor(xyz / voxel_size).astype(np.int64),
+            np.column_stack((xyz * w[:, None], rgb.astype(float) * w[:, None], w)),
+        )
         level = 0
         while level < len(levels) and levels[level] is not None:
             chunk = merge_voxels(levels[level], chunk)

@@ -208,3 +208,245 @@ def test_disjoint_agents_produce_zero_constraints_and_mark_second_unregistered(t
     assert report['constraints_summary']['accepted'] == 0
     assert report['agents']['robot_03']['registered'] is False
     assert not (out / 'global_trajectories' / 'robot_03.tum').exists()
+
+
+def test_loop_cycle_pcm_accepts_drifted_lever_arm_and_runs_fast_on_dense_graph():
+    import time
+    from accord.multi_agent.pcm import are_consistent, implied_agent_transform
+
+    T_true = sim3.exp(np.array([4.0, -3.0, 0.2, 0.0, 0.0, np.radians(25.0), 0.0]))
+    n_inliers = 120
+    poses_by_agent = {'robot_01': {}, 'robot_02': {}}
+    paths_by_agent = {'robot_01': {}, 'robot_02': {}}
+    candidates = []
+
+    for i in range(n_inliers):
+        sid = f'{i:06d}'
+        x = 0.5 * i  # Up to 59.5 m from origin so small angular drift creates >2 m lever-arm error at t=0.
+        T_a = np.eye(4)
+        T_a[0, 3] = x
+        T_offset = np.eye(4)
+        T_offset[1, 3] = 0.5
+        # True relative observation between submap a_i and b_i; agent B odometry drifts in yaw at ~0.04 deg/m.
+        yaw_drift = np.radians(0.04 * x)
+        R_drift = sim3.exp(np.array([0.0, 0.0, 0.0, 0.0, 0.0, yaw_drift, 0.0]))
+        T_b = sim3.pose(sim3.inverse(T_true) @ T_a @ T_offset @ R_drift)
+        poses_by_agent['robot_01'][sid] = T_a
+        poses_by_agent['robot_02'][sid] = T_b
+        paths_by_agent['robot_01'][sid] = x
+        paths_by_agent['robot_02'][sid] = x
+
+        M_uv = T_offset
+        candidates.append({
+            'agent_a': 'robot_01',
+            'submap_a': sid,
+            'agent_b': 'robot_02',
+            'submap_b': sid,
+            'T_a_b': sim3.pose(M_uv),
+            'scale': 1.0,
+            'confidence': 0.9,
+        })
+
+    # Verify origin-projected comparison would have failed between first and last submap!
+    T0 = implied_agent_transform(
+        poses_by_agent['robot_01']['000000'],
+        poses_by_agent['robot_02']['000000'],
+        candidates[0]['T_a_b'],
+        candidates[0]['scale'],
+    )
+    T_last = implied_agent_transform(
+        poses_by_agent['robot_01'][f'{n_inliers - 1:06d}'],
+        poses_by_agent['robot_02'][f'{n_inliers - 1:06d}'],
+        candidates[-1]['T_a_b'],
+        candidates[-1]['scale'],
+    )
+    assert not are_consistent(T0, T_last, max_translation_m=0.5)
+
+    # Append false outliers with wrong translations.
+    for j in range(5):
+        bad_T = np.eye(4)
+        bad_T[0, 3] = 8.0 + j
+        sid = f'{j:06d}'
+        candidates.append({
+            'agent_a': 'robot_01',
+            'submap_a': sid,
+            'agent_b': 'robot_02',
+            'submap_b': sid,
+            'T_a_b': bad_T,
+            'scale': 1.0,
+            'confidence': 0.99,
+        })
+
+    t0 = time.monotonic()
+    accepted, rejected = select_consistent_set(
+        candidates,
+        poses_by_agent,
+        min_clique_size=2,
+        paths_by_agent=paths_by_agent,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert accepted == list(range(n_inliers))
+    assert set(rejected.keys()) == set(range(n_inliers, n_inliers + 5))
+
+
+def test_transform_tum_trajectory_by_submaps_interpolates_nonrigid_corrections(tmp_path):
+    from accord.multi_agent.report import transform_tum_trajectory_by_submaps
+
+    src = tmp_path / 'local.tum'
+    dst = tmp_path / 'global.tum'
+    lines = []
+    for k in range(5):
+        T_local = np.eye(4)
+        T_local[0, 3] = float(k)
+        lines.append(tum_line(1.0 + 0.5 * k, T_local))
+    src.write_text(''.join(lines), encoding='utf-8')
+
+    # Submap 0 has identity correction; submap 1 at t=3.0 has a +1.0m Y correction and +10 deg yaw.
+    T_Ai_0 = np.eye(4)
+    T_G_0 = np.eye(4)
+    T_Ai_1 = np.eye(4)
+    T_Ai_1[0, 3] = 4.0
+    C_1 = sim3.exp(np.array([0.0, 1.0, 0.0, 0.0, 0.0, np.radians(10.0), 0.0]))
+    T_G_1 = C_1 @ T_Ai_1
+
+    submap_entries = [
+        {'timestamp': 1.0, 'T_Ai_submap': T_Ai_0.tolist(), 'T_G_submap': T_G_0.tolist()},
+        {'timestamp': 3.0, 'T_Ai_submap': T_Ai_1.tolist(), 'T_G_submap': T_G_1.tolist()},
+    ]
+    transform_tum_trajectory_by_submaps(src, dst, submap_entries)
+
+    rows = [list(map(float, ln.split())) for ln in dst.read_text(encoding='utf-8').splitlines() if ln.strip()]
+    assert len(rows) == 5
+    # At t=1.0: correction is identity -> (0, 0, 0)
+    np.testing.assert_allclose(rows[0][1:4], [0.0, 0.0, 0.0], atol=1e-6)
+    # At t=3.0: matches T_G_1 position
+    np.testing.assert_allclose(rows[4][1:4], T_G_1[:3, 3], atol=1e-6)
+    # At midpoint t=2.0: Y shift is halfway (~0.5 m) in correction translation
+    assert 0.4 < rows[2][2] < 1.1
+
+
+def test_pose_guided_stage2_reclaims_early_cluster_and_discovers_spatial_pairs(tmp_path, matcher, mapping):
+    from accord.multi_agent.descriptors import extract_submap_features
+    from accord.multi_agent.registration import find_pose_guided_constraints
+    from accord.multi_agent.session import AgentSpec
+
+    T_G_Ab_true = sim3.exp(np.array([2.0, -1.0, 0.2, 0.0, 0.0, np.radians(20.0), 0.0]))
+    cols = [10, 16, 22, 28, 34, 40]
+    run_a = tmp_path / 'run_a'
+    run_b = tmp_path / 'run_b'
+    _make_dotted_agent_run(run_a, 'robot_01', 'run_01', columns=cols, T_G_Ai=None)
+    _make_dotted_agent_run(run_b, 'robot_02', 'run_02', columns=cols, T_G_Ai=T_G_Ab_true)
+
+    descriptors = {'robot_01': {}, 'robot_02': {}}
+    global_poses = {'robot_01': {}, 'robot_02': {}}
+    local_poses = {'robot_01': {}, 'robot_02': {}}
+    paths = {'robot_01': {}, 'robot_02': {}}
+    for aid, run, T_agent in (('robot_01', run_a, np.eye(4)), ('robot_02', run_b, T_G_Ab_true)):
+        idx = json.loads((run / 'map' / 'map_index.json').read_text(encoding='utf-8'))['submaps']
+        for k, (sid, entry) in enumerate(sorted(idx.items())):
+            with np.load(run / 'map' / entry['file'], allow_pickle=False) as sm_arc:
+                sm = {key: sm_arc[key].copy() for key in sm_arc.files}
+            descriptors[aid][sid] = extract_submap_features(sm, 0, matcher, mapping)
+            T_loc = np.array(entry['T_map_submap'], float)
+            local_poses[aid][sid] = T_loc
+            global_poses[aid][sid] = T_agent @ T_loc
+            paths[aid][sid] = float(k)
+
+    # Simulate Stage-1 accepted constraints only on the tail submaps (000004, 000005),
+    # while (000000, 000001) were falsely dropped as pcm_inconsistent, plus one corrupt outlier (000002 -> 000002).
+    accepted_s1 = []
+    for k in (4, 5):
+        sid = f'{k:06d}'
+        accepted_s1.append({
+            'source': f'robot_01/{sid}',
+            'target': f'robot_02/{sid}',
+            'agent_a': 'robot_01',
+            'submap_a': sid,
+            'agent_b': 'robot_02',
+            'submap_b': sid,
+            'T_source_target': np.eye(4).tolist(),
+        })
+    bad_rel = np.eye(4)
+    bad_rel[0, 3] = 8.0
+    rejected_s1 = [
+        {
+            'agent_a': 'robot_01',
+            'submap_a': '000000',
+            'agent_b': 'robot_02',
+            'submap_b': '000000',
+            'reason': 'pcm_inconsistent',
+            'similarity': 0.95,
+            'T_source_target': np.eye(4).tolist(),
+        },
+        {
+            'agent_a': 'robot_01',
+            'submap_a': '000001',
+            'agent_b': 'robot_02',
+            'submap_b': '000001',
+            'reason': 'pcm_inconsistent',
+            'similarity': 0.94,
+            'T_source_target': np.eye(4).tolist(),
+        },
+        {
+            'agent_a': 'robot_01',
+            'submap_a': '000002',
+            'agent_b': 'robot_02',
+            'submap_b': '000002',
+            'reason': 'pcm_inconsistent',
+            'similarity': 0.90,
+            'T_source_target': bad_rel.tolist(),
+        },
+    ]
+
+    agents = [
+        AgentSpec('robot_01', 'run_01', run_a, 'odom_1', 'ns', 'm', 'right', False),
+        AgentSpec('robot_02', 'run_02', run_b, 'odom_2', 'ns', 'm', 'right', False),
+    ]
+    res = find_pose_guided_constraints(
+        agents,
+        global_poses,
+        local_poses,
+        paths,
+        descriptors,
+        matcher,
+        mapping,
+        accepted_s1,
+        rejected_s1,
+        max_distance_m=1.5,
+        max_angle_deg=35.0,
+        top_k=2,
+        min_local_support=1,
+    )
+
+    acc_keys = {(r['agent_a'], r['submap_a'], r['agent_b'], r['submap_b']) for r in res['accepted']}
+    assert ('robot_01', '000000', 'robot_02', '000000') in acc_keys
+    assert ('robot_01', '000001', 'robot_02', '000001') in acc_keys
+    assert ('robot_01', '000000', 'robot_02', '000000') in res['reclaimed_pairs']
+    assert ('robot_01', '000001', 'robot_02', '000001') in res['reclaimed_pairs']
+    # Verify all accepted records carry points_a / points_b and match true relative pose between submaps.
+    assert all('points_a' in r and len(r['points_a']) > 10 for r in res['accepted'])
+    for r in res['accepted']:
+        T_expected = sim3.inverse(global_poses[r['agent_a']][r['submap_a']]) @ global_poses[r['agent_b']][r['submap_b']]
+        delta = sim3.log(sim3.inverse(T_expected) @ np.array(r['T_source_target']))
+        assert np.linalg.norm(delta[:3]) < 0.02
+
+
+def test_retrieve_candidates_handles_empty_fallback_descriptor_shapes():
+    from accord.multi_agent.descriptors import GLOBAL_DESCRIPTOR_BINS, compute_global_descriptor
+    from accord.multi_agent.retrieval import retrieve_candidates
+
+    # Simulate XFeat 64-D (320-D VLAD-lite) mixed with an empty/dark submap (2048-D zero fallback).
+    rng = np.random.default_rng(11)
+    desc_valid = rng.normal(size=(20, 64)).astype(np.float32)
+    g_valid = compute_global_descriptor(desc_valid)
+    g_empty = compute_global_descriptor(None)
+    assert g_valid.shape == (320,) and g_empty.shape == (GLOBAL_DESCRIPTOR_BINS,)
+
+    agent_descriptors = {
+        'iphone': {'000000': {'global_descriptor': g_empty}, '000001': {'global_descriptor': g_valid}},
+        'samsung': {'000000': {'global_descriptor': g_valid}, '000001': {'global_descriptor': g_empty}},
+    }
+    cands = retrieve_candidates(agent_descriptors, top_k=3, min_similarity=0.5)
+    assert len(cands) == 1
+    assert cands[0]['submap_a'] == '000001' and cands[0]['submap_b'] == '000000'

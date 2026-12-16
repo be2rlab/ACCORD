@@ -4,7 +4,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from accord.mapper import sim3
-from accord.mapper.graph import PointFactor, PoseFactor, ScaleFactor, Sim3Graph
+from accord.mapper.graph import GravityFactor, PointFactor, PoseFactor, ScaleFactor, Sim3Graph, UP
 from accord.multi_agent.global_graph import GlobalGraph
 
 POINTS = np.random.default_rng(7).normal(size=(24, 3)) + [0.0, 0.0, 3.0]
@@ -136,3 +136,114 @@ def test_global_graph_solve_is_deterministic_under_insertion_order():
     r2 = g2.solve('robot_01')
 
     np.testing.assert_allclose(r1['agent_results']['robot_02']['T_G_Ai'], r2['agent_results']['robot_02']['T_G_Ai'], atol=1e-12)
+
+
+def test_gravity_factor_jacobian_and_tilt_reduction():
+    factor = GravityFactor('a', np.array([0.05, -0.04, 0.998]) / np.linalg.norm([0.05, -0.04, 0.998]), sigma_rad=0.05, huber_delta=1e6)
+    T = _sim3_matrix(scale=1.15, roll=0.12, pitch=-0.09, yaw=0.7, t=(0.3, -0.2, 0.1))
+    _, _, blocks = factor.linearize({'a': T})
+    block = blocks['a'] @ Sim3Graph.chart(T)
+    for k in range(7):
+        step = np.zeros(7)
+        step[k] = 1e-6
+        plus = {'a': Sim3Graph.retract(T, step)}
+        minus = {'a': Sim3Graph.retract(T, -step)}
+        numeric = (factor.linearize(plus, False)[1] - factor.linearize(minus, False)[1]) / 2e-6
+        np.testing.assert_allclose(numeric, block[:, k], atol=1e-6)
+
+    graph = Sim3Graph()
+    graph.add_node('fixed', np.eye(4), free=False)
+    graph.add_node('b', _sim3_matrix(scale=1.1, roll=0.2, pitch=-0.15, yaw=0.5, t=(1.0, 2.0, 0.0)))
+    graph.add(PoseFactor('fixed', 'b', _sim3_matrix(yaw=0.5, t=(1.0, 2.0, 0.0)), np.r_[np.full(3, 0.05), np.full(3, 0.5)]))
+    graph.add(GravityFactor('b', UP, sigma_rad=np.radians(1.0)))
+    graph.optimize(max_iterations=25)
+    R_opt = sim3.pose(graph.nodes['b'])[:3, :3]
+    tilt_deg = np.degrees(np.arccos(np.clip((R_opt @ UP)[2], -1.0, 1.0)))
+    assert tilt_deg < 0.2
+
+
+def test_add_agent_run_always_adds_star_scale_anchor_preserving_local_edges():
+    poses = [_sim3_matrix(), _sim3_matrix(t=(1.0, 0.0, 0.0)), _sim3_matrix(t=(2.0, 0.0, 0.0))]
+    idx = _make_agent_index(poses)
+
+    # Without local_graph: star anchor_graph_sigma scale edges are added from 000000 to all others.
+    gg_legacy = GlobalGraph()
+    gg_legacy.add_agent_run('robot_01', idx, local_graph=None)
+    legacy_scales = [e for e in gg_legacy.edges if e['kind'] == 'scale']
+    assert len(legacy_scales) == 2
+
+    # With local_graph containing scale edges: both the 2 local scale edges and the 2 star anchor edges are present.
+    local_graph = {
+        'nodes': {f'{i:06d}': {'t': float(i), 'path_m': float(i)} for i in range(3)},
+        'edges': [
+            {'a': '000000', 'b': '000001', 'kind': 'odometry', 'measurement': poses[1].tolist(), 'sigmas': [0.02]*3 + [0.01]*3},
+            {'a': '000001', 'b': '000002', 'kind': 'odometry', 'measurement': poses[1].tolist(), 'sigmas': [0.02]*3 + [0.01]*3},
+            {'a': '000000', 'b': '000001', 'kind': 'scale', 'log_ratio': 0.0, 'sigma_log': 0.05},
+            {'a': '000001', 'b': '000002', 'kind': 'scale', 'log_ratio': 0.0, 'sigma_log': 0.05},
+        ],
+    }
+    gg_with_local = GlobalGraph()
+    gg_with_local.add_agent_run('robot_01', idx, local_graph=local_graph)
+    all_scales = [e for e in gg_with_local.edges if e['kind'] == 'scale']
+    local_scales = [e for e in all_scales if np.isclose(e['sigma_log'], 0.05)]
+    anchor_scales = [e for e in all_scales if np.isclose(e['sigma_log'], gg_with_local.cfg['anchor_graph_sigma'])]
+    assert len(local_scales) == 2
+    assert len(anchor_scales) == 2
+    assert all(e['a'] == 'robot_01/000000' for e in anchor_scales)
+    assert {e['b'] for e in anchor_scales} == {'robot_01/000001', 'robot_01/000002'}
+
+
+def test_prune_outlier_inter_agent_edges_keeps_graph_connected():
+    T_true = _sim3_matrix(scale=1.0, yaw=0.0, t=(0.0, 0.0, 0.0))
+    poses = [_sim3_matrix(), _sim3_matrix(t=(1.0, 0.0, 0.0))]
+    idx = _make_agent_index(poses)
+
+    gg = GlobalGraph()
+    gg.add_agent_run('robot_01', idx)
+    gg.add_agent_run('robot_02', idx)
+    # Two consistent constraints + one grossly corrupted constraint.
+    for sid in ('000000', '000001'):
+        gg.add_inter_agent_constraint({
+            'source': f'robot_01/{sid}',
+            'target': f'robot_02/{sid}',
+            'T_source_target': T_true,
+            'scale': 1.0,
+            'points_a': POINTS,
+            'points_b': POINTS,
+            'confidence': 0.9,
+            'inliers': 200,
+        })
+    bad_T = _sim3_matrix(t=(5.0, 0.0, 0.0))
+    gg.add_inter_agent_constraint({
+        'source': 'robot_01/000000',
+        'target': 'robot_02/000001',
+        'T_source_target': bad_T,
+        'scale': 1.0,
+        'points_a': POINTS,
+        'points_b': ((POINTS - bad_T[:3, 3]) @ bad_T[:3, :3]),
+        'confidence': 0.2,
+        'inliers': 30,
+    })
+
+    gg.solve('robot_01', dof=5)
+    pruned = gg.prune_outlier_inter_agent_edges('robot_01', max_translation_m=0.8)
+    assert ('robot_01/000000', 'robot_02/000001') in pruned
+    # Remaining two good edges stay intact and keep both agents connected.
+    remaining_pairs = {(e['a'], e['b']) for e in gg.edges if e['provenance'] == 'inter_agent'}
+    assert ('robot_01/000000', 'robot_02/000000') in remaining_pairs
+    assert ('robot_01/000001', 'robot_02/000001') in remaining_pairs
+
+    # Removing the sole bridge edge must be refused so robot_02 does not disconnect.
+    gg_single = GlobalGraph()
+    gg_single.add_agent_run('robot_01', _make_agent_index([_sim3_matrix()]))
+    gg_single.add_agent_run('robot_02', _make_agent_index([_sim3_matrix()]))
+    gg_single.add_inter_agent_constraint({
+        'source': 'robot_01/000000',
+        'target': 'robot_02/000000',
+        'T_source_target': bad_T,
+        'scale': 1.0,
+        'points_a': POINTS,
+        'points_b': POINTS,
+    })
+    gg_single.nodes['robot_02/000000']['global_pose'] = np.eye(4)
+    assert gg_single.prune_outlier_inter_agent_edges('robot_01', max_translation_m=0.5) == []
