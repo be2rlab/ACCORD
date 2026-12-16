@@ -180,6 +180,62 @@ reliability and the **RGB8** colour transformer. Adapt these if you change the n
 The cloud appears only after mapping produces a live map. If it does not appear, check the node logs, domain ID, DDS
 discovery, IPC and the PointCloud2 QoS.
 
+## Multi-agent mapping
+
+ACCORD supports combining multiple independent camera-IMU runs into one consistent Sim(3) global map and trajectory set, both offline and online over ROS 2 (see [docs/MULTI_AGENT_MAPPING.md](docs/MULTI_AGENT_MAPPING.md) for the full design contract).
+
+| Global fused map (`vio13`, 10 s overlap) | Overlap & inter-agent loop constraints |
+|---|---|
+| ![ACCORD multi-agent fused map on Phone Rig vio13](docs/multi-agent-vio13-overview.jpg) | ![Close-up of the 10-second overlap and inter-agent constraints](docs/multi-agent-vio13-overlap.jpg) |
+
+*Two-agent split on Phone Rig `vio13` with 10 s of shared overlap (`--mode auto --dof 7 --revisit`): `robot_01` (cyan), `robot_02` (orange), submap nodes (white), and verified `inter_agent` constraints (magenta).*
+
+### Implemented capabilities
+
+- **Immutable run artifacts & graph serialization**: passing `--agent-id`, `--run-id`, and `--session-id` to `scripts/run.py` or `accord_node` emits a SHA-256 verified `manifest.json` alongside `map/graph.json` (`accord.local_graph` v1) without altering single-agent behaviour. Existing legacy runs without `manifest.json` remain readable.
+- **Session manifest & offline fusion (`./accord fuse`)**: validates `accord.multi_agent` v1 session files, verifies input checksums, and supports `prior`, `auto` (no initial placement required), and `hybrid` modes while keeping source runs read-only.
+- **Automatic cross-agent registration & outlier rejection**: extracts compact L2-normalized global descriptors (`src/accord/multi_agent/descriptors.py`), retrieves candidate submap pairs (`retrieval.py`), verifies geometry bidirectionally with XFeat + LighterGlue PnP (`src/accord/mapper/matching.py`), and filters false positives via Pairwise Consistent Measurement Set Maximization (PCM maximum clique in `pcm.py`).
+- **Global Sim(3) pose graph & quality gates**: optimizes connected components rooted at the fixed reference gauge in 5-DoF or 7-DoF (`Sim3Graph`, `--dof 7`), marks disconnected agents as `unregistered` without polluting the map, and enforces quality gates in `report.json` and `constraints.json`.
+- **Multi-resolution revisit depth correction (`--revisit`)**: aligns depth scales across cameras with different image resolutions before voxel fusion (`src/accord/mapper/revisit.py`).
+- **Multi-agent Rerun viewer (`./accord view-session`)**: visualizes per-agent global trajectories, submap graph nodes, accepted `inter_agent` loop edges, `global_map.ply`, and the session quality report.
+- **Sequence-split benchmark helper (`scripts/run_split_multi_agent.py`)**: splits any recorded sequence (such as Phone Rig `vio13` or EuRoC `V1_01_easy`) into two overlapping segments, runs both agents, and fuses them automatically.
+- **Online ROS 2 coordination (`accord_coordinator`)**: subscribes to compact `SubmapSummary` messages (`ros2/accord_ros/accord_ros/protocol.py`, never dense `PointCloud2`), incrementally registers agents with VPR + PCM + `GlobalGraph`, publishes monotonic `AgentCorrection` updates, and broadcasts `global_map -> <agent_id>/map` TF frames (`ros2/accord_ros/launch/multi_agent.launch.py`).
+
+### Usage examples
+
+**1. Multi-session offline fusion:**
+
+```bash
+python3 scripts/run.py --dataset euroc --data data/euroc --sequence V1_01_easy \
+  --out runs/ma_v1_01 --agent-id robot_01 --run-id run_v1_01 --session-id euroc_room1
+python3 scripts/run.py --dataset euroc --data data/euroc --sequence V1_02_medium \
+  --out runs/ma_v1_02 --agent-id robot_02 --run-id run_v1_02 --session-id euroc_room1
+
+# Fuse with automatic VPR+PCM registration, 7-DoF Sim(3) solve, and revisit correction (GPU recommended for XFeat)
+scripts/docker.sh python3 scripts/fuse_session.py \
+  --session runs/euroc_room1.yaml --out runs/euroc_room1_fused --mode auto --dof 7 --revisit
+
+# Inspect the fused session in Rerun (or CPU-only CLI: ./accord fuse ...)
+./accord view-session runs/euroc_room1_fused
+```
+
+**2. Split a single sequence (e.g., Phone Rig `vio13` with 10 s overlap) into two agents:**
+
+```bash
+make phone_rig RELEASE=/path/to/phone_rig_dataset
+scripts/docker.sh python3 scripts/run_split_multi_agent.py \
+  --dataset rig_iphone --sequence vio13 --overlap 10 \
+  --out runs/ma_vio13_iphone --weights thirdparty/da3_weights/base
+./accord view-session runs/ma_vio13_iphone/fused
+```
+
+**3. Online ROS 2 coordination (after `make image`):**
+
+```bash
+ACCORD_DOCKER_ARGS="--network host -e ROS_DOMAIN_ID=0" ./accord shell
+ros2 launch accord_ros multi_agent.launch.py session_id:=warehouse_01
+```
+
 ## Scoring and ablation
 
 [docs/SCORING.md](docs/SCORING.md): `scripts/score.sh RUN...` scores runs and prints the table.
