@@ -191,6 +191,8 @@ ACCORD supports combining multiple independent camera-IMU runs into one consiste
 | ![4-agent multi-session map on Phone Rig vio11](docs/multi-agent-vio11-4agent.jpg) | ![3-agent cross-device map on Phone Rig vio13](docs/multi-agent-vio13-3agent.jpg) |
 | **2-agent indoor corridors `vio01` (iPhone + Samsung)** | **2-agent EuRoC Room 1 (`V1_01` + `V1_02`, `0.031 m` ATE)** |
 | ![2-agent cross-device corridor map on Phone Rig vio01](docs/multi-agent-vio01-cross-device.jpg) | ![2-agent indoor Vicon room map on EuRoC Room 1](docs/multi-agent-euroc-room1.jpg) |
+| **2-agent cross-trajectory `vio03` + `vio04` (overview)** | **2-agent cross-trajectory `vio03` + `vio04` (top-down)** |
+| ![2-agent cross-trajectory courtyard map on Phone Rig vio03 and vio04](docs/multi-agent-vio03-vio04-overview.jpg) | ![Top-down view of distinct vio03 iPhone and vio04 Samsung trajectories](docs/multi-agent-vio03-vio04-topdown.jpg) |
 
 *Multi-agent Rerun visualizations (`--mode auto --dof 7 --revisit`): each trajectory uses a distinct per-agent color (cyan, orange, green, pink), white markers show submap graph nodes, and magenta edges show verified `inter_agent` Sim(3) constraints.*
 
@@ -212,11 +214,14 @@ ACCORD supports combining multiple independent camera-IMU runs into one consiste
 | EuRoC `V1_01` + `V1_02` (indoor Vicon) | 2 | 2 / 2 | 352 / 323 | 0.042 / 0.044 | **0.031** | 0.464 m / 0.638 |
 | EuRoC `V1_01` split (indoor Vicon) | 2 | 2 / 2 | 294 / 119 | 0.036 / 0.089 | **0.049** | 0.549 m / 0.556 |
 | Phone Rig `vio01` (iPhone + Samsung, corridor) | 2 | 2 / 2 | 80 / 520 | 0.881 / 0.423 | **0.674** | 0.184 m / **0.675** |
+| Phone Rig `vio03` + `vio04` (iPhone + Samsung, diff. routes)\* | 2 | 2 / 2 | 150 / 877 | 1.233 / 0.510 | **0.914** | 0.246 m / **0.672** |
 | Phone Rig `vio11` (iPhone + Samsung, daylight) | 2 | 2 / 2 | 311 / 546 | 0.277 / 0.284 | **0.236** | 0.178 m / **0.770** |
 | Phone Rig `vio11` (2x iPhone + 2x Samsung) | **4** | **4 / 4** | **491 / 2290** | 0.230–0.242 | **0.229** | **0.174 m / 0.772** |
 | Phone Rig `vio13` (iPhone + Samsung, night) | 2 | 2 / 2 | 262 / 1081 | 1.157 / 1.544 | **0.511** | **0.168 m / 0.683** |
 | Phone Rig `vio13` (2x iPhone + Samsung, night) | **3** | **3 / 3** | **252 / 1633** | 0.688 / 0.723 / 1.544 | **0.507** | **0.170 m / 0.680** |
 | Disjoint `V1_01` + `beerlab` (negative control) | 2 | 1 / 2 | 0 / 460 (0% FP) | — | — | — |
+
+\* *`vio03` (`rig_iphone`, 238 s) and `vio04` (`rig_android`, 316 s) are two separate walks with independent RTAB-Map references (`vio04`'s reference has no long-range loop closure); their reference frames are aligned via rigid LiDAR-to-LiDAR ICP (60.2% overlap, 0.078 m median residual; 0.099 m / 0.31° from ACCORD's visual alignment) for joint ATE and combined surface scoring.*
 
 ### Usage examples
 

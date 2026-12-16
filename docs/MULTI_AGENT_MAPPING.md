@@ -398,6 +398,8 @@ sequenceDiagram
 | ![4-agent multi-session map on Phone Rig vio11](multi-agent-vio11-4agent.jpg) | ![3-agent cross-device map on Phone Rig vio13](multi-agent-vio13-3agent.jpg) |
 | **2-agent indoor corridors `vio01` (iPhone + Samsung)** | **2-agent EuRoC Room 1 (`V1_01` + `V1_02`, `0.031 m` ATE)** |
 | ![2-agent cross-device map on Phone Rig vio01](multi-agent-vio01-cross-device.jpg) | ![2-agent indoor Vicon room map on EuRoC Room 1](multi-agent-euroc-room1.jpg) |
+| **2-agent cross-trajectory `vio03` + `vio04` (overview)** | **2-agent cross-trajectory `vio03` + `vio04` (top-down)** |
+| ![2-agent cross-trajectory courtyard map on Phone Rig vio03 and vio04](multi-agent-vio03-vio04-overview.jpg) | ![Top-down view of distinct vio03 iPhone and vio04 Samsung trajectories](multi-agent-vio03-vio04-topdown.jpg) |
 
 | Global fused map (`vio13`, 10 s overlap) | Overlap & inter-agent loop constraints |
 |---|---|
@@ -410,11 +412,14 @@ sequenceDiagram
 | EuRoC `V1_01` + `V1_02` | 2 | 2 / 2 | 352 / 323 | 0.042 / 0.044 | **0.031** / 0.069 | **0.030** | 0.464 m / 0.638 |
 | EuRoC `V1_01` split | 2 | 2 / 2 | 294 / 119 | 0.036 / 0.089 | **0.049** / 0.179 | **0.060** | 0.549 m / 0.556 |
 | Phone Rig `vio01` (iPhone + Samsung) | 2 | 2 / 2 | 80 / 520 | 0.881 / 0.423 | **0.674** / 1.375 | 0.950 | 0.184 m / 0.675 |
+| Phone Rig `vio03` + `vio04` (iPhone + Samsung)\* | 2 | 2 / 2 | 150 / 877 | 1.233 / 0.510 | **0.914** / 2.139 | **0.798** | 0.246 m / 0.672 |
 | Phone Rig `vio11` (iPhone + Samsung) | 2 | 2 / 2 | 311 / 546 | 0.277 / 0.284 | **0.236** / 0.498 | **0.249** | 0.178 m / 0.770 |
 | Phone Rig `vio11` (2x iPhone + 2x Samsung) | **4** | **4 / 4** | **491 / 2290** | 0.230–0.242 | **0.229** / 0.555 | **0.322** | 0.174 m / **0.772** |
 | Phone Rig `vio13` (iPhone + Samsung) | 2 | 2 / 2 | 262 / 1081 | 1.157 / 1.544 | **0.511** / 1.146 | **0.541** | **0.168 m / 0.683** |
 | Phone Rig `vio13` (2x iPhone + Samsung) | **3** | **3 / 3** | **252 / 1633** | 0.688 / 0.723 / 1.544 | **0.507** / 1.208 | **0.605** | 0.170 m / 0.680 |
 | Disjoint `V1_01` + `beerlab` (negative) | 2 | 1 / 2 | 0 / 460 (0% FP) | — | — | — | — |
+
+\* *`vio03` (`rig_iphone`, 238 s) and `vio04` (`rig_android`, 316 s) are separate walks in the same courtyard (`vio04`'s RTAB-Map reference has no long-range loop closure); their reference frames are aligned via rigid LiDAR-to-LiDAR ICP (60.2% overlap, 0.078 m median residual; 0.099 m / 0.31° vs. ACCORD's visual alignment) for joint ATE and combined surface scoring.*
 
 ```mermaid
 xychart-beta
