@@ -58,6 +58,21 @@ def edge_content_hash(edge):
     return hashlib.sha256(encoded).hexdigest()
 
 
+class RigidSE3Graph(Graph):
+    """6-DoF rigid SE(3) pose graph (translation + 3D rotation, unit scale)."""
+
+    DOF = 6
+    _CHART = np.eye(7)[:, :6]
+
+    @staticmethod
+    def chart(transform):
+        return RigidSE3Graph._CHART
+
+    @staticmethod
+    def retract(transform, step):
+        return transform @ sim3.exp(np.r_[np.asarray(step, float), 0.0])
+
+
 class GlobalGraph:
     """Namespaced multi-agent Sim(3) pose graph."""
 
@@ -67,6 +82,9 @@ class GlobalGraph:
         self.agent_nodes = {}
         self.edges = []
         self._edge_keys = set()
+        self.last_active_graph = None
+        self.last_active_edges = []
+        self.last_gauge_node = None
 
     def _add_edge(self, edge):
         if edge['a'] == edge['b'] or edge['a'] not in self.nodes or edge['b'] not in self.nodes:
@@ -446,10 +464,140 @@ class GlobalGraph:
             self._edge_keys = {(e['a'], e['b'], e['kind'], e['provenance'], e['content_hash']) for e in remaining}
         return pruned
 
-    def solve(self, reference_agent_id, dof=5, max_iterations=25, prior_agents=None):
+    def _solve_rigid_agent_level(self, reference_agent_id, dof=5, max_iterations=25, prior_agents=None, mode='rigid_se3'):
+        """Solve one rigid SE(3) or Sim(3) transform ``T_G_Ai`` per registered agent."""
+        ref_nodes = self.agent_nodes.get(reference_agent_id) or []
+        if not ref_nodes:
+            raise ValueError(f'no valid global gauge for reference agent {reference_agent_id!r}')
+        gauge_node = ref_nodes[0]
+        self.initialize_from_constraints(reference_agent_id, prior_agents=prior_agents, dof=dof)
+
+        sorted_edges = sorted(
+            self.edges,
+            key=lambda e: (e['a'], e['b'], e['kind'], e['provenance'], e['content_hash']),
+        )
+        # Connected components on submaps define which agents have a valid path to the gauge.
+        submap_graph = self._build_solver_graph(sorted(self.nodes), sorted_edges, gauge_node, dof)
+        components = submap_graph.connected_components()
+        gauge_component = next((comp for comp in components if gauge_node in comp), set())
+        reg_agents = sorted(
+            aid for aid, nids in self.agent_nodes.items()
+            if nids and any(nid in gauge_component for nid in nids)
+        )
+
+        # Extract initial per-agent T_G_Ai from initialized submap poses.
+        init_T_G_Ai = {}
+        for aid in reg_agents:
+            if aid == reference_agent_id:
+                init_T_G_Ai[aid] = np.eye(4, dtype=float)
+            else:
+                first = self.nodes[self.agent_nodes[aid][0]]
+                T_raw = sim3.validate(first['global_pose'] @ sim3.inverse(first['local_pose']))
+                if mode == 'rigid_se3':
+                    T_raw = sim3.pose(T_raw)
+                init_T_G_Ai[aid] = T_raw
+
+        solver = RigidSE3Graph() if mode == 'rigid_se3' else Sim3Graph()
+        for aid in reg_agents:
+            solver.add_node(aid, init_T_G_Ai[aid], free=(aid != reference_agent_id))
+
+        agent_edges_count = 0
+        for edge in sorted_edges:
+            if edge['a'] not in gauge_component or edge['b'] not in gauge_component:
+                continue
+            aid_a, _ = split_global_id(edge['a'])
+            aid_b, _ = split_global_id(edge['b'])
+            if aid_a == aid_b:
+                continue
+            Ta_loc = self.nodes[edge['a']]['local_pose']
+            Tb_loc = self.nodes[edge['b']]['local_pose']
+            kind = edge['kind']
+            if kind == 'points':
+                pa = np.asarray(edge['points_a'], float) @ Ta_loc[:3, :3].T + Ta_loc[:3, 3]
+                pb = np.asarray(edge['points_b'], float) @ Tb_loc[:3, :3].T + Tb_loc[:3, 3]
+                solver.add(PointFactor(
+                    aid_a, aid_b, pa, pb,
+                    sigma=self.cfg['sparse_sigma_m'],
+                    sigma_radial=self.cfg['sparse_sigma_radial'],
+                    sigma_lateral=self.cfg['sparse_sigma_lateral'],
+                    weight=float(edge.get('weight', 1.0)),
+                ))
+                agent_edges_count += 1
+            elif kind == 'odometry':
+                meas = sim3.pose(sim3.pose(Ta_loc) @ sim3.validate(edge['measurement']) @ sim3.inverse(sim3.pose(Tb_loc)))
+                solver.add(PoseFactor(aid_a, aid_b, meas, edge['sigmas']))
+                agent_edges_count += 1
+            elif kind == 'scale' and mode == 'rigid_sim3':
+                lr = float(edge['log_ratio']) - float(np.log(sim3.scale(Tb_loc))) + float(np.log(sim3.scale(Ta_loc)))
+                solver.add(ScaleFactor(aid_a, aid_b, lr, float(edge['sigma_log'])))
+                agent_edges_count += 1
+
+        if mode == 'rigid_sim3':
+            gravity_deg = self.cfg.get('gravity_prior_deg')
+            if gravity_deg is not None and float(gravity_deg) > 0.0:
+                sigma_rad = float(np.radians(float(gravity_deg)))
+                for aid in reg_agents:
+                    if aid != reference_agent_id:
+                        solver.add(GravityFactor(aid, UP, sigma_rad))
+
+        if any(solver.free.values()) and agent_edges_count > 0:
+            solver.optimize(max_iterations=max_iterations)
+
+        for aid in reg_agents:
+            T_G_Ai = sim3.validate(solver.nodes[aid])
+            if mode == 'rigid_se3':
+                T_G_Ai = sim3.pose(T_G_Ai)
+            for gid in self.agent_nodes[aid]:
+                self.nodes[gid]['global_pose'] = sim3.validate(T_G_Ai @ self.nodes[gid]['local_pose'])
+
+        agent_results = {}
+        for agent_id in sorted(self.agent_nodes):
+            nodes = self.agent_nodes[agent_id]
+            if not nodes:
+                agent_results[agent_id] = dict(registered=False, reason='agent_has_no_submaps', T_G_Ai=None, scale=None)
+            elif agent_id not in solver.nodes:
+                agent_results[agent_id] = dict(registered=False, reason='disconnected_from_gauge', T_G_Ai=None, scale=None)
+            else:
+                T_G_Ai = sim3.validate(solver.nodes[agent_id])
+                if mode == 'rigid_se3':
+                    T_G_Ai = sim3.pose(T_G_Ai)
+                agent_results[agent_id] = dict(
+                    registered=True,
+                    reason=None,
+                    T_G_Ai=T_G_Ai,
+                    scale=float(sim3.scale(T_G_Ai)),
+                )
+
+        active_keys = sorted(gauge_component)
+        active_edges = [e for e in sorted_edges if e['a'] in gauge_component and e['b'] in gauge_component]
+        self.last_active_graph = solver
+        self.last_active_edges = active_edges
+        self.last_gauge_node = gauge_node
+        return dict(
+            gauge_node=gauge_node,
+            registered_nodes=active_keys,
+            agent_results=agent_results,
+            graph_stats=dict(
+                nodes=len(self.nodes),
+                active_nodes=len(active_keys),
+                edges=len(sorted_edges),
+                active_edges=len(active_edges),
+                components=len(components),
+                agent_transform_mode=mode,
+            ),
+            residuals=self._edge_residuals(),
+        )
+
+    def solve(self, reference_agent_id, dof=5, max_iterations=25, prior_agents=None, agent_transform_mode='submap_sim3'):
         """Solve the connected component rooted at ``reference_agent_id``'s fixed gauge."""
         if dof not in (5, 7):
             raise ValueError(f'unsupported graph DoF: {dof}')
+        if agent_transform_mode not in ('submap_sim3', 'rigid_se3', 'rigid_sim3'):
+            raise ValueError(f'unsupported agent_transform_mode: {agent_transform_mode!r}')
+        if agent_transform_mode != 'submap_sim3':
+            return self._solve_rigid_agent_level(
+                reference_agent_id, dof=dof, max_iterations=max_iterations, prior_agents=prior_agents, mode=agent_transform_mode
+            )
         ref_nodes = self.agent_nodes.get(reference_agent_id) or []
         if not ref_nodes:
             raise ValueError(f'no valid global gauge for reference agent {reference_agent_id!r}')
@@ -473,6 +621,9 @@ class GlobalGraph:
 
         for key in active_keys:
             self.nodes[key]['global_pose'] = sim3.validate(active_graph.nodes[key])
+        self.last_active_graph = active_graph
+        self.last_active_edges = active_edges
+        self.last_gauge_node = gauge_node
 
         agent_results = {}
         for agent_id in sorted(self.agent_nodes):

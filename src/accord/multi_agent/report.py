@@ -181,7 +181,17 @@ def _atomic_write_json(path, payload):
     tmp.replace(path)
 
 
-def write_session_outputs(out_dir, session, agent_poses, constraints, global_index, report, xyz=None, rgb=None):
+def write_session_outputs(
+    out_dir,
+    session,
+    agent_poses,
+    constraints,
+    global_index,
+    report,
+    xyz=None,
+    rgb=None,
+    joint_corrections=None,
+):
     """Write all multi-agent session artifacts without mutating source agent directories."""
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -237,6 +247,11 @@ def write_session_outputs(out_dir, session, agent_poses, constraints, global_ind
     report_path = out_dir / 'report.json'
     _atomic_write_json(report_path, report)
     written_files.append(report_path)
+
+    if joint_corrections is not None:
+        jc_path = out_dir / 'joint_corrections.json'
+        _atomic_write_json(jc_path, joint_corrections)
+        written_files.append(jc_path)
 
     entries = [
         dict(

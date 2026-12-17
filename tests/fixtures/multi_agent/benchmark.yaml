@@ -1,0 +1,130 @@
+defaults:
+  matcher: dots
+  seeds:
+  - 0
+  voxel_m: 0.04
+  pixel_step: 2
+  cfg:
+    vpr_min_similarity: 0.2
+    vpr_top_k: 3
+    revisit_min_shared: 40
+    joint_min_shared: 40
+variants:
+- id: S
+  kind: solo
+- id: R
+  mode: auto
+  dof: 7
+  revisit: false
+  cfg:
+    agent_transform_mode: rigid_se3
+    pcm_mode: 'off'
+    enable_pose_guided_stage2: false
+    gravity_prior_deg: 2.0
+- id: A0
+  mode: auto
+  dof: 7
+  revisit: false
+  cfg:
+    agent_transform_mode: submap_sim3
+    pcm_mode: 'off'
+    enable_pose_guided_stage2: false
+    gravity_prior_deg: 2.0
+- id: A1
+  inherits: A0
+  cfg:
+    pcm_mode: fixed
+- id: A2
+  inherits: A1
+  cfg:
+    pcm_mode: drift
+- id: A3
+  inherits: A2
+  cfg:
+    enable_pose_guided_stage2: true
+    enable_post_solve_pruning: true
+- id: G5
+  inherits: A3
+  dof: 5
+  cfg:
+    gravity_prior_deg: 0.0
+- id: G7
+  inherits: A3
+  dof: 7
+  cfg:
+    gravity_prior_deg: 0.0
+- id: D1
+  inherits: A3
+  revisit: true
+  cfg:
+    revisit_scope: intra_agent
+    fuse_weighted: true
+- id: D2
+  inherits: A3
+  revisit: true
+  cfg:
+    revisit_scope: all
+    fuse_weighted: true
+- id: D3
+  inherits: D2
+  cfg:
+    fuse_weighted: false
+- id: U
+  inherits: A3
+  cfg:
+    pcm_mode: uncertainty
+- id: J0
+  inherits: A3
+  revisit: false
+  cfg:
+    joint_refinement: true
+    joint_lock_poses: true
+- id: J
+  inherits: A3
+  revisit: false
+  cfg:
+    joint_refinement: true
+    joint_lock_poses: false
+- id: UJ
+  inherits: U
+  revisit: false
+  cfg:
+    joint_refinement: true
+    joint_lock_poses: false
+cases:
+- case_id: synth_pos
+  session: data/session_pos.yaml
+  data_root: data/gt
+  reference_manifest: data/reference_manifest.yaml
+  capture_type: synthetic
+  device_ids:
+  - synth_cam_a
+  - synth_cam_b
+  recording_ids:
+  - synth_rec_a
+  - synth_rec_b
+  duration_s: 7.5
+  overlap_s: 7.5
+  split: dev
+  expected_agents:
+  - robot_01
+  - robot_02
+  negative: false
+- case_id: synth_neg
+  session: data/session_neg.yaml
+  data_root: data/gt
+  reference_manifest: null
+  capture_type: synthetic
+  device_ids:
+  - synth_cam_a
+  - synth_cam_c
+  recording_ids:
+  - synth_rec_a
+  - synth_rec_c
+  duration_s: 7.5
+  overlap_s: 0.0
+  split: dev
+  expected_agents:
+  - robot_01
+  - robot_03
+  negative: true

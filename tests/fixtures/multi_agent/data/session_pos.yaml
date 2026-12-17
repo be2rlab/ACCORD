@@ -1,0 +1,19 @@
+schema: accord.multi_agent
+schema_version: 1
+session_id: synth_pos
+reference_agent_id: robot_01
+agents:
+- agent_id: robot_01
+  run_id: run_01
+  artifact: runs/robot_01
+  coordinate_frame: odom_1
+  time_unit: ns
+  length_unit: m
+  handedness: right
+- agent_id: robot_02
+  run_id: run_02
+  artifact: runs/robot_02
+  coordinate_frame: odom_2
+  time_unit: ns
+  length_unit: m
+  handedness: right

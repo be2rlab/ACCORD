@@ -1,0 +1,138 @@
+# Example configuration for scripts/benchmark_multi_agent.py
+# Copy to config/multi_agent/benchmark.local.yaml (git-ignored) and fill in local paths.
+
+defaults:
+  matcher: xfeat
+  seeds: [0, 1, 2]
+  voxel_m: null          # inherit from agent run.json mapping.voxel_m
+  pixel_step: null       # inherit from agent run.json mapping.pixel_step
+  cfg:
+    vpr_top_k: 5
+    vpr_min_similarity: 0.25
+
+variants:
+  - id: S
+    kind: solo
+    description: Single-agent local runs scored independently
+  - id: R
+    mode: auto
+    dof: 7
+    revisit: false
+    cfg:
+      agent_transform_mode: rigid_se3
+      pcm_mode: "off"
+      enable_pose_guided_stage2: false
+      gravity_prior_deg: 2.0
+    description: One rigid SE(3) per agent on the same verifier-passed matches as A0
+  - id: A0
+    mode: auto
+    dof: 7
+    revisit: false
+    cfg:
+      agent_transform_mode: submap_sim3
+      pcm_mode: "off"
+      enable_pose_guided_stage2: false
+      gravity_prior_deg: 2.0
+    description: Submap Sim(3) graph with bidirectional verifier only (PCM and Stage-2 off)
+  - id: A1
+    inherits: A0
+    cfg:
+      pcm_mode: fixed
+    description: A0 + fixed-threshold PCM (both drift coefficients 0)
+  - id: A2
+    inherits: A1
+    cfg:
+      pcm_mode: drift
+    description: A1 + drift-adaptive loop-cycle PCM (v3)
+  - id: A3
+    inherits: A2
+    cfg:
+      enable_pose_guided_stage2: true
+      enable_post_solve_pruning: true
+    description: A2 + Stage-2 pose-guided refinement and post-solve outlier pruning (v3 graph)
+  - id: G5
+    inherits: A3
+    dof: 5
+    cfg:
+      gravity_prior_deg: 0.0
+    description: A3 with 5-DoF graph and no gravity prior
+  - id: G7
+    inherits: A3
+    dof: 7
+    cfg:
+      gravity_prior_deg: 0.0
+    description: A3 with 7-DoF graph and no gravity prior
+  - id: D1
+    inherits: A3
+    revisit: true
+    cfg:
+      revisit_scope: intra_agent
+      fuse_weighted: true
+    description: A3 + intra-agent revisit depth scale agreement only
+  - id: D2
+    inherits: A3
+    revisit: true
+    cfg:
+      revisit_scope: all
+      fuse_weighted: true
+    description: A3 + full cross-agent revisit depth scale agreement (v3)
+  - id: D3
+    inherits: D2
+    cfg:
+      fuse_weighted: false
+    description: D2 without distance/confidence voxel weighting
+  - id: U
+    inherits: A3
+    cfg:
+      pcm_mode: uncertainty
+    description: A3 replacing drift-adaptive PCM with uncertainty-aware Mahalanobis PCM (P2)
+  - id: J0
+    inherits: A3
+    revisit: false
+    cfg:
+      joint_refinement: true
+      joint_lock_poses: true
+      joint_sigma_d: 0.15
+    description: A3 + P3 objective with poses locked (depth-only control)
+  - id: J
+    inherits: A3
+    revisit: false
+    cfg:
+      joint_refinement: true
+      joint_lock_poses: false
+      joint_sigma_d: 0.15
+    description: A3 + P3 joint pose and depth optimization
+  - id: UJ
+    inherits: U
+    revisit: false
+    cfg:
+      joint_refinement: true
+      joint_lock_poses: false
+      joint_sigma_d: 0.15
+    description: Uncertainty-aware PCM (U) + Joint pose-depth optimization (J)
+
+cases:
+  - case_id: euroc_room1_example
+    session: runs/euroc_room1.yaml
+    data_root: data
+    reference_manifest: null
+    capture_type: multi_pass
+    device_ids: [euroc_vi_sensor]
+    recording_ids: [V1_01_easy, V1_02_medium]
+    duration_s: 221.0
+    overlap_s: 80.0
+    split: dev
+    expected_agents: [robot_01, robot_02]
+    negative: false
+  - case_id: vio03_vio04_example
+    session: runs/ma_vio03_vio04/session.yaml
+    data_root: data/accord-phone-rig
+    reference_manifest: config/multi_agent/references/vio03_vio04.reference.yaml
+    capture_type: independent_walks
+    device_ids: [rig_iphone, rig_android]
+    recording_ids: [vio03, vio04]
+    duration_s: 551.1
+    overlap_s: unknown
+    split: test
+    expected_agents: [vio03_iphone, vio04_samsung]
+    negative: false

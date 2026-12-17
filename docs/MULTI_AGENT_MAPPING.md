@@ -57,10 +57,10 @@ flowchart TB
 | Session validation | Parse `accord.multi_agent` v1 YAML/JSON, support legacy runs | [session.py](../src/accord/multi_agent/session.py) |
 | Shared geometric verifier | XFeat/LighterGlue PnP + 4x4 tile spread + bidirectional Sim(3) check | [matching.py](../src/accord/mapper/matching.py) |
 | Descriptor & VPR retrieval | L2-normalized VLAD-lite / BoW pooling + shape-safe cross-agent top-K retrieval | [descriptors.py](../src/accord/multi_agent/descriptors.py), [retrieval.py](../src/accord/multi_agent/retrieval.py) |
-| Outlier rejection & Stage-2 (PCM) | Drift-adaptive loop-cycle PCM (Tomita max clique) + Two-Stage pose-guided spatial refinement | [pcm.py](../src/accord/multi_agent/pcm.py), [registration.py](../src/accord/multi_agent/registration.py) |
-| Global Sim(3) pose graph | Gauge isolation, medoid BFS init, weighted `PointFactor`, `GravityFactor`, & outlier pruning | [graph.py](../src/accord/mapper/graph.py), [global_graph.py](../src/accord/multi_agent/global_graph.py) |
-| Cross-agent fusion & gates | Frame ID namespacing, FOV-culled `Agreement` revisit, weighted voxel fusion, `report.json` | [revisit.py](../src/accord/mapper/revisit.py), [fusion.py](../src/accord/multi_agent/fusion.py), [report.py](../src/accord/multi_agent/report.py) |
-| CLIs, scoring & Rerun visuals | Offline fusion, split runs, `./accord score-session`, Rerun viewer & 3D preview renderer | [fuse_session.py](../scripts/fuse_session.py), [score_session.py](../scripts/score_session.py), [view_session.py](../scripts/view_session.py), [render_session_preview.py](../scripts/render_session_preview.py) |
+| Outlier rejection & Stage-2 (PCM) | Drift-adaptive / uncertainty-aware loop-cycle PCM (`pcm_mode`) + Tomita max clique + Stage-2 pose-guided refinement | [pcm.py](../src/accord/multi_agent/pcm.py), [registration.py](../src/accord/multi_agent/registration.py) |
+| Global Sim(3) pose graph | Gauge isolation, medoid BFS init, weighted `PointFactor`, `GravityFactor`, & outlier pruning; `RigidSE3Graph` control | [graph.py](../src/accord/mapper/graph.py), [global_graph.py](../src/accord/multi_agent/global_graph.py) |
+| Cross-agent fusion & gates | Frame ID namespacing, post-solve FOV-culled `Agreement` revisit (CPU/CUDA), opt-in P3 joint refinement, weighted voxel fusion, `report.json` | [revisit.py](../src/accord/mapper/revisit.py), [joint_refinement.py](../src/accord/multi_agent/joint_refinement.py), [fusion.py](../src/accord/multi_agent/fusion.py), [report.py](../src/accord/multi_agent/report.py) |
+| CLIs, scoring & Rerun visuals | Offline fusion, split runs, `./accord score-session` (multi-ref), ablation runner, Rerun viewer & 3D preview | [fuse_session.py](../scripts/fuse_session.py), [score_session.py](../scripts/score_session.py), [benchmark_multi_agent.py](../scripts/benchmark_multi_agent.py), [view_session.py](../scripts/view_session.py) |
 | Online ROS 2 coordination | Compact `SubmapSummary` / `AgentCorrection` protocol, `CoordinatorNode` | [protocol.py](../ros2/accord_ros/accord_ros/protocol.py), [coordinator.py](../ros2/accord_ros/accord_ros/coordinator.py), [node.py](../ros2/accord_ros/accord_ros/node.py) |
 
 ## 1. Scope and non-goals
@@ -271,17 +271,26 @@ flowchart TD
     PNP -->|"PnP fail / <4 tiles / low inliers"| REJ
     PNP --> BI["Depth Consistency & Bidirectional Sim(3) Cycle Check"]
     BI -->|"Asymmetric or depth mismatch"| REJ
-    BI --> PCM["PCM: Build Pairwise Sim(3) Consistency Graph per Agent Pair"]
-    PCM --> CLIQUE["Bron-Kerbosch Maximum Clique (min_clique_size >= 2 without prior)"]
+    BI --> PCM["PCM: Build Pairwise Loop-Cycle Consistency Graph (pcm_mode=drift)"]
+    PCM --> CLIQUE["Step-Bounded Tomita Maximum Clique (max_steps=200k, min_clique>=2 without prior)"]
     CLIQUE -->|"Inconsistent or clique too small"| REJ
-    CLIQUE --> ACC["Accepted Inter-Agent Constraints -> GlobalGraph"]
+    CLIQUE --> ACC["Stage-1 Accepted Constraints -> GlobalGraph"]
+    ACC --> ST2["Stage-2 Pose-Guided Reclaim & Spatial Discovery + Post-Solve Outlier Pruning"]
+    ST2 --> G_FINAL["Final Global Graph State"]
 ```
 
 Key design choices:
 
+- **Doc-vs-Code Discrepancy Reconciliation (P0 Audit)**:
+  1. **PCM implementation vs early spec**: `pcm.py` does *not* project transforms to a fixed origin or run unbounded Bron-Kerbosch; it evaluates normalized-direction Sim(3) loop cycles $C = A_1^{-1} A_2 M_2 B_2^{-1} B_1 M_1^{-1}$ with linear path-drift growth (`drift_m_per_m`, `drift_deg_per_m`), solves exact-or-bounded maximum cliques using Tomita pivoting with `max_steps=200_000`, and follows the Stage-1 solve with two-pass Stage-2 pose-guided constraint reclaim/discovery and post-solve graph residual outlier pruning (`enable_pose_guided_stage2`, `enable_post_solve_pruning`).
+  2. **Revisit ordering**: `revisit.Agreement` runs strictly **after** the global Sim(3) pose graph has finished solving (fixing submap poses while solving a robust L1/Huber log-depth system across submaps), rather than jointly with poses.
 - **Bidirectional Sim(3) cycle check**: evaluates both `a -> b` and `b -> a` and verifies `M_ab @ M_ba ≈ I` in Sim(3) (accounting for depth scale ratio `1 / scale`), eliminating one-way false PnP matches.
-- **Pairwise Consistent Measurement Set Maximization (PCM)**: each verified match `(u_k, v_k)` implies a relative agent transform `T_Aa_Ab^(k) = T_Aa_uk @ M_uk_vk @ inv(T_Ab_vk)`. Two matches are consistent only if `sim3.log(inv(T_1) @ T_2)` falls within translation, rotation, and log-scale bounds. Only the largest mutually consistent clique enters optimization.
-- **Full diagnostics**: every rejected candidate is preserved with its exact rejection reason (`too_few_matches`, `insufficient_inliers`, `poor_spatial_spread`, `depth_inconsistency`, `asymmetric_match`, `pcm_inconsistent`, `pcm_below_min_clique`) in `constraints.json`.
+- **Pairwise Consistent Measurement Set Maximization (PCM)**: for two verified matches $M_1, M_2$ between an ordered agent pair, their loop cycle $C = A_1^{-1} A_2 M_2 B_2^{-1} B_1 M_1^{-1}$ has tangent residual $r = \log_{\mathrm{Sim}(3)}(C) \in \mathbb{R}^7$. Four configurable modes are supported (`pcm_mode`):
+  - `drift` (**default v3**): linear translational/rotational bounds growing with intra-agent odometry arc length (`|pa_1 - pa_2| + |pb_1 - pb_2|`).
+  - `fixed`: zero drift coefficients (fixed bounds).
+  - `off`: disables Stage-1 PCM filtering (control baseline).
+  - `uncertainty` (**opt-in P2**): covariance-transported Mahalanobis test $d^2 = r^\top \Sigma_r^{-1} r \le \chi^2_{0.99,7} = 18.475$ combined with absolute safety caps ($4.5\,\text{m}$, $30^\circ$, $0.20$ log-scale), using measured odometry/match covariances when present and an explicit SPD proxy otherwise (tracking `proxy_fraction` and $d^2$ quantiles in `pcm_stats`).
+- **Full diagnostics**: every rejected candidate is preserved with its exact rejection reason (`too_few_matches`, `insufficient_inliers`, `poor_spatial_spread`, `depth_inconsistency`, `asymmetric_match`, `pcm_inconsistent`, `pcm_below_min_clique`, `graph_residual_outlier`, `stage2_local_inconsistent`) in `constraints.json`.
 
 ## 7. Global graph contract and optimization flow
 
@@ -348,9 +357,17 @@ A fusion job writes a new session artifact and never mutates its agent inputs:
 └── report.json
 ```
 
-When `--revisit` is enabled, `src/accord/mapper/revisit.py` runs cross-agent
-depth scale agreement across all registered submaps (supporting heterogeneous
-camera resolutions via shape-grouped projection) before voxel fusion.
+When `--revisit` is enabled, `src/accord/mapper/revisit.py` runs strictly **after** `GlobalGraph.solve()` (with fixed submap poses) to compute per-frame log-depth corrections across all registered submaps (`revisit_scope: all | intra_agent`). Batch projection `_project_group` and `Agreement.pair` dispatch automatically to PyTorch CUDA when available (`ACCORD_REVISIT_DEVICE=cpu` forces NumPy fallback) using an IEEE-even median sort matching NumPy's `nanmedian`, supporting heterogeneous camera resolutions via shape-grouped projection before voxel fusion (`fuse_weighted: true | false`).
+
+### Experimental Opt-In Research Extensions (P1–P3, Default OFF)
+
+All research extensions default to OFF (`v3` legacy behavior unchanged):
+
+- **P1 Scorer & Benchmark Runner (`scripts/score_session.py`, `scripts/benchmark_multi_agent.py`)**:
+  - `score_session.py` reports rigid `SE(3)`-only Solo ATE, Joint ATE (single global `SE(3)` fit), and Cross-Agent ATE (fit `T_ref_G` on reference agent only, pooled and macro-averaged across non-reference agents), registration accounting (`connected` vs `correctly_registered` within `2.0 m / 20 deg` vs `misregistered` vs `disconnected`, plus `false_merge_session`), independent GT-pose loop precision/recall (`loop_evaluation`), fixed-voxel surface metrics (Accuracy, Completeness, symmetric Chamfer, P/R/F1 at 5/10/20/50 cm, `coverage_20cm`), and `--reference-manifest` for multi-reference common-frame evaluation (`unavailable` when distinct frames lack a validated transform).
+  - `benchmark_multi_agent.py` runs deterministic ablation matrices (`--dry-run`, `--resume` with `run_signature` tamper detection, and `--no-caches` for cold-start timing).
+- **P2 Uncertainty-Aware PCM (`cfg.pcm_mode: uncertainty`)**: covariance-propagated Mahalanobis loop-cycle consistency test in `src/accord/multi_agent/pcm.py`.
+- **P3 Joint Pose + Depth Refinement (`cfg.joint_refinement: true`, `cfg.joint_lock_poses: bool`, 7-DoF offline only, mutually exclusive with `revisit_correction`)**: implemented in `src/accord/multi_agent/joint_refinement.py` (with CUDA correspondence projection via `ACCORD_JOINT_DEVICE`), minimizing $E_{\text{graph}}(X) + \lambda_d \sum w_k \rho_{\text{Huber}}(r_k / \sigma_d) + \lambda_c \sum \frac{1}{2}(c_f / \sigma_c)^2$ via sparse Levenberg-Marquardt with gauge locking, frame ID sharing across windows, quality-gate fallback recovery, and persisted corrections (`joint_corrections.json`). See [MULTI_AGENT_EXPERIMENTS.md](MULTI_AGENT_EXPERIMENTS.md) for the full ablation evaluation.
 
 Quality gates fail explicitly (while still writing `report.json`) when any of
 these are violated:

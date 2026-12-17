@@ -1,7 +1,25 @@
+import os
+
 import numpy as np
 
 from . import sim3
 from .filtering import usable
+
+
+def _resolve_torch_device(device=None):
+    """Return ``(torch, torch.device)`` when PyTorch GPU (or explicit ``torch_cpu``) is active, else ``(None, None)``."""
+    req = os.environ.get('ACCORD_REVISIT_DEVICE', '').strip().lower() if device is None else str(device).strip().lower()
+    if req == 'cpu':
+        return None, None
+    try:
+        import torch
+    except ImportError:
+        return None, None
+    if req == 'torch_cpu':
+        return torch, torch.device('cpu')
+    if req in ('', 'auto', 'cuda') and torch.cuda.is_available():
+        return torch, torch.device('cuda')
+    return None, None
 
 
 def stack(submaps, poses, scales, cfg):
@@ -19,9 +37,11 @@ def stack(submaps, poses, scales, cfg):
     return dict(depth=depth_out, K=np.stack(K), T=np.stack(T), window=np.asarray(window))
 
 
-def _project_group(X, c_i, target_depths, target_K, target_T, cos_min, gate):
-    """Project world points ``X`` from source frame ``c_i`` into a batch of same-resolution target frames."""
+def _project_group_numpy(X, c_i, target_depths, target_K, target_T, cos_min, gate):
+    """Project world points ``X`` from source frame ``c_i`` into a batch of same-resolution target frames (NumPy CPU)."""
     n = len(target_depths)
+    if n == 0 or len(X) == 0:
+        return np.full(n, np.nan), np.zeros(n, int)
     h, w = target_depths.shape[1:]
     R = target_T[:, :3, :3].astype(np.float32)
     c = target_T[:, :3, 3].astype(np.float32)
@@ -47,6 +67,76 @@ def _project_group(X, c_i, target_depths, target_K, target_T, cos_min, gate):
     if len(rows):
         median[rows] = np.nanmedian(np.where(ok, r, np.nan)[rows], axis=1)
     return median, count
+
+
+def _project_group_torch(X, c_i, target_depths, target_K, target_T, cos_min, gate, torch_mod, dev, target_scales=None):
+    """Project world points ``X`` from source frame ``c_i`` into a batch of same-resolution frames using PyTorch."""
+    n = len(target_depths)
+    if n == 0 or len(X) == 0:
+        return np.full(n, np.nan), np.zeros(n, int)
+    with torch_mod.no_grad():
+        depths_t = (
+            target_depths
+            if torch_mod.is_tensor(target_depths) and target_depths.device == dev and target_depths.dtype == torch_mod.float32
+            else torch_mod.as_tensor(target_depths, dtype=torch_mod.float32, device=dev)
+        )
+        h, w = depths_t.shape[1:]
+        if h == 0 or w == 0:
+            return np.full(n, np.nan), np.zeros(n, int)
+        X_t = torch_mod.as_tensor(X, dtype=torch_mod.float32, device=dev)
+        c_i_t = torch_mod.as_tensor(c_i, dtype=torch_mod.float32, device=dev)
+        K_t = torch_mod.as_tensor(target_K, dtype=torch_mod.float32, device=dev)
+        T_t = torch_mod.as_tensor(target_T, dtype=torch_mod.float32, device=dev)
+
+        R = T_t[:, :3, :3]
+        c = T_t[:, :3, 3]
+        rel = X_t.unsqueeze(0) - c.unsqueeze(1)
+        Xc = torch_mod.bmm(rel, R)
+        zc = Xc[..., 2]
+        uvw = torch_mod.bmm(Xc, K_t.transpose(1, 2))
+        ub = torch_mod.round(uvw[..., 0] / zc).to(torch_mod.int64)
+        vb = torch_mod.round(uvw[..., 1] / zc).to(torch_mod.int64)
+        own = X_t - c_i_t
+        cos = torch_mod.einsum('jnk,nk->jn', rel, own) / (
+            torch_mod.linalg.norm(rel, dim=2) * torch_mod.linalg.norm(own, dim=1).unsqueeze(0)
+        )
+        ok = (zc > .15) & (ub >= 0) & (ub < w) & (vb >= 0) & (vb < h) & (cos >= cos_min)
+        zero_idx = torch_mod.zeros(1, dtype=torch_mod.int64, device=dev)
+        ub_safe = torch_mod.where(ok, ub, zero_idx).clamp(0, w - 1)
+        vb_safe = torch_mod.where(ok, vb, zero_idx).clamp(0, h - 1)
+        row_ids = torch_mod.arange(n, device=dev, dtype=torch_mod.int64).unsqueeze(1)
+        zb = depths_t[row_ids, vb_safe, ub_safe]
+        if target_scales is not None:
+            zb = zb * torch_mod.as_tensor(target_scales, dtype=torch_mod.float32, device=dev).unsqueeze(1)
+        r = torch_mod.log(zb) - torch_mod.log(zc)
+        ok = ok & torch_mod.isfinite(r) & (r.abs() < gate)
+        count_t = ok.sum(dim=1)
+        median_np = np.full(n, np.nan)
+        rows = torch_mod.nonzero(count_t >= 50, as_tuple=False).squeeze(1)
+        if rows.numel() > 0:
+            r_sel = r[rows]
+            ok_sel = ok[rows]
+            cnt_sel = count_t[rows]
+            r_clean = torch_mod.where(ok_sel, r_sel, torch_mod.full_like(r_sel, float('inf')))
+            sorted_vals, _ = torch_mod.sort(r_clean, dim=1)
+            r_idx = torch_mod.arange(rows.numel(), device=dev, dtype=torch_mod.int64)
+            lo = sorted_vals[r_idx, (cnt_sel - 1) // 2]
+            hi = sorted_vals[r_idx, cnt_sel // 2]
+            med_t = 0.5 * (lo.double() + hi.double())
+            median_np[rows.detach().cpu().numpy()] = med_t.detach().cpu().numpy()
+        return median_np, count_t.detach().cpu().numpy().astype(int)
+
+
+def _project_group(X, c_i, target_depths, target_K, target_T, cos_min, gate, device=None):
+    """Project world points ``X`` from source frame ``c_i`` into a batch of same-resolution target frames."""
+    torch_mod, dev = _resolve_torch_device(device)
+    if torch_mod is not None and dev is not None:
+        try:
+            return _project_group_torch(X, c_i, target_depths, target_K, target_T, cos_min, gate, torch_mod, dev)
+        except RuntimeError:
+            if dev.type == 'cuda':
+                torch_mod.cuda.empty_cache()
+    return _project_group_numpy(X, c_i, target_depths, target_K, target_T, cos_min, gate)
 
 
 def project(i, D, cos_min, step, gate):
@@ -155,11 +245,16 @@ def agreement(D, cfg):
     return median, count
 
 
-def solve(median, count, window, cfg, rounds=10):
+def solve(median, count, window, cfg, rounds=10, groups=None, pair_scope='all'):
+    if pair_scope not in ('all', 'intra_group'):
+        raise ValueError(f'unsupported pair_scope: {pair_scope!r}')
     median, window = np.asarray(median, float), np.asarray(window)
     need = int(cfg['revisit_min_shared'])
     a_all = (median - median.T) / 2
     ok = (count >= need) & (count.T >= need) & (window[:, None] != window[None, :]) & np.isfinite(a_all)
+    if pair_scope == 'intra_group' and groups is not None:
+        g_arr = np.asarray(groups)
+        ok &= (g_arr[:, None] == g_arr[None, :])
     n = len(median)
     i, j = np.nonzero(np.triu(ok, 1))
     degree = np.bincount(np.r_[i, j], minlength=n)
@@ -218,25 +313,43 @@ class Agreement:
 
     CHUNK = 64          # images projected into at once
 
-    def __init__(self, cfg, shrink=1, shared_only=False):
+    def __init__(self, cfg, shrink=1, shared_only=False, pair_scope='all'):
         """``shared_only``: an image of another window is projected back into this window's only where this one's
         projection found the surface shared enough for ``solve`` to count the pair (``revisit_min_shared``, each way);
         the corrections are the same, the pairs it would not count stay unmeasured."""
-        self.cfg, self.shrink, self.shared_only = cfg, int(shrink), shared_only
+        if pair_scope not in ('all', 'intra_group'):
+            raise ValueError(f'unsupported pair_scope: {pair_scope!r}')
+        self.cfg, self.shrink, self.shared_only, self.pair_scope = cfg, int(shrink), shared_only, pair_scope
         self.step = max(1, int(cfg['revisit_step']) // self.shrink)
         self.max_ang_rad = float(np.deg2rad(cfg['revisit_max_angle_deg']))
         self.cos_min = float(np.cos(self.max_ang_rad))
         self.gate = float(cfg['revisit_gate_log'])
         self.rows = {}                  # window -> its images' rows, in the order of its images
-        self.depth, self.K, self.local, self.radius, self.window = [], [], [], [], []      # by row; depth at scale 1
+        self.depth, self.K, self.local, self.radius, self.window, self.group = [], [], [], [], [], []      # by row; depth at scale 1
         self.c_cam, self.r_cam, self.c_ext, self.r_ext, self.half_fov, self.has_pts = [], [], [], [], [], []
         self.T, self.scale = [], []
+        self._depth_gpu = []
         self.median, self.count = np.full((0, 0), np.nan), np.zeros((0, 0), np.int32)
 
-    def place(self, key, pose, scale, sm=None):
+    def clear_gpu_cache(self):
+        self._depth_gpu = []
+        torch_mod, dev = _resolve_torch_device()
+        if torch_mod is not None and dev is not None and dev.type == 'cuda':
+            torch_mod.cuda.empty_cache()
+
+    def _get_depth_gpu(self, k, torch_mod, dev):
+        while len(self._depth_gpu) < len(self.depth):
+            self._depth_gpu.append(None)
+        cached = self._depth_gpu[k]
+        if cached is None or cached.device != dev:
+            cached = torch_mod.as_tensor(self.depth[k], dtype=torch_mod.float32, device=dev)
+            self._depth_gpu[k] = cached
+        return cached
+
+    def place(self, key, pose, scale, sm=None, group=None):
         """A window where the map has it: new (with its submap ``sm``) or moved; its pairs are measured again."""
         if key not in self.rows:
-            self.add(key, sm)
+            self.add(key, sm, group=group)
         self.set(key, pose, scale)
         self.measure(self.rows[key])
 
@@ -245,9 +358,11 @@ class Agreement:
         for r in self.rows[key]:
             self.T[r], self.scale[r] = np.asarray(pose, float) @ self.local[r], float(scale)
 
-    def add(self, key, sm=None, images=None):
+    def add(self, key, sm=None, images=None, group=None):
         """A new window, from its submap ``sm`` or from its ``images`` as ``prepare`` keeps them."""
         first = len(self.depth)
+        win_idx = len(self.rows)
+        group_val = key if group is None else group
         for image in images if images is not None else prepare(sm, self.cfg, self.shrink):
             self.depth.append(image['depth'])
             self.K.append(image['K'])
@@ -270,7 +385,8 @@ class Agreement:
                 self.r_ext.append(rad * float(np.exp(self.gate)))
                 self.half_fov.append(np.pi)
                 self.has_pts.append(rad > 0.0)
-            self.window.append(len(self.rows))
+            self.window.append(win_idx)
+            self.group.append(group_val)
             self.T.append(None)
             self.scale.append(1.)
         self.rows[key] = list(range(first, len(self.depth)))
@@ -288,6 +404,10 @@ class Agreement:
             others = others[np.isin(window[others], np.asarray(list(windows)))]
         self.median[np.ix_(rows, others)], self.median[np.ix_(others, rows)] = np.nan, np.nan
         self.count[np.ix_(rows, others)], self.count[np.ix_(others, rows)] = 0, 0
+        if self.pair_scope == 'intra_group':
+            row_groups = {self.group[int(r)] for r in rows}
+            group_arr = np.asarray(self.group)
+            others = others[np.isin(group_arr[others], list(row_groups))]
         if not len(others):
             return
 
@@ -328,6 +448,44 @@ class Agreement:
                 self.pair(j, targets)
 
     def pair(self, i, targets):
+        targets = np.asarray(targets, dtype=int)
+        if not len(targets):
+            return
+        torch_mod, dev = _resolve_torch_device()
+        if torch_mod is not None and dev is not None:
+            try:
+                src_depth = self.depth[i] * np.float32(self.scale[i])
+                h, w = src_depth.shape
+                v, u = np.mgrid[self.step // 2:h:self.step, self.step // 2:w:self.step]
+                v, u = v.ravel(), u.ravel()
+                z = src_depth[v, u]
+                keep = np.isfinite(z)
+                u, v, z = u[keep], v[keep], z[keep].astype(np.float64)
+                if len(z) < 100:
+                    self.median[i, targets] = np.nan
+                    self.count[i, targets] = 0
+                    return
+                cam = np.column_stack((u, v, np.ones(len(z)))) @ np.linalg.inv(self.K[i]).T * z[:, None]
+                X = (cam @ self.T[i][:3, :3].T + self.T[i][:3, 3]).astype(np.float32)
+                c_i = self.T[i][:3, 3].astype(np.float32)
+                by_shape = {}
+                for k in targets:
+                    k_int = int(k)
+                    by_shape.setdefault(self.depth[k_int].shape, []).append(k_int)
+                for grp in by_shape.values():
+                    grp_depths = torch_mod.stack([self._get_depth_gpu(k, torch_mod, dev) for k in grp])
+                    grp_scales = np.asarray([self.scale[k] for k in grp], dtype=np.float32)
+                    grp_K = np.stack([self.K[k] for k in grp])
+                    grp_T = np.stack([self.T[k] for k in grp])
+                    grp_med, grp_cnt = _project_group_torch(
+                        X, c_i, grp_depths, grp_K, grp_T, self.cos_min, self.gate, torch_mod, dev,
+                        target_scales=grp_scales,
+                    )
+                    self.median[i, grp] = grp_med
+                    self.count[i, grp] = grp_cnt
+                return
+            except RuntimeError:
+                self.clear_gpu_cache()
         index = np.r_[i, targets]
         depths = [self.depth[k] * np.float32(self.scale[k]) for k in index]
         depth_arg = np.stack(depths) if len({d.shape for d in depths}) == 1 else depths
@@ -340,14 +498,39 @@ class Agreement:
         """Each window's corrections and how many images of other windows each of its images shares a surface with."""
         if not self.depth:
             return {}
-        c, degree = solve(self.median, self.count, np.asarray(self.window), self.cfg)
+        c, degree = solve(
+            self.median,
+            self.count,
+            np.asarray(self.window),
+            self.cfg,
+            groups=self.group,
+            pair_scope=self.pair_scope,
+        )
         return {key: (c[rows], degree[rows]) for key, rows in self.rows.items()}
 
     def pairs(self):
         """The pairs ``solve`` counts, and their log ratio (the second image's depth over the first's)."""
         need, window = int(self.cfg['revisit_min_shared']), np.asarray(self.window)
         a = (self.median - self.median.T) / 2
-        return (self.count >= need) & (self.count.T >= need) & (window[:, None] != window[None, :]) & np.isfinite(a), a
+        ok = (self.count >= need) & (self.count.T >= need) & (window[:, None] != window[None, :]) & np.isfinite(a)
+        if self.pair_scope == 'intra_group':
+            g_arr = np.asarray(self.group)
+            ok &= (g_arr[:, None] == g_arr[None, :])
+        return ok, a
+
+    def pair_counts(self):
+        """Count total, intra-group, and inter-group counted image pairs."""
+        if not self.depth:
+            return {'total_pairs': 0, 'intra_group_pairs': 0, 'inter_group_pairs': 0}
+        ok, _ = self.pairs()
+        i, j = np.nonzero(np.triu(ok, 1))
+        if not len(i):
+            return {'total_pairs': 0, 'intra_group_pairs': 0, 'inter_group_pairs': 0}
+        g_arr = np.asarray(self.group)
+        same = g_arr[i] == g_arr[j]
+        intra = int(np.sum(same))
+        total = int(len(i))
+        return {'total_pairs': total, 'intra_group_pairs': intra, 'inter_group_pairs': total - intra}
 
     def rejected(self, limit):
         """The images to leave out of a map drawn as it is: while an image puts the surface it shares with most of the

@@ -1,0 +1,30 @@
+# Scorer-only multi-reference manifest for Phone Rig vio03 (iPhone) + vio04 (Android)
+# Verified via rigid LiDAR-to-LiDAR ICP (runs/ma_vio03_vio04/fused_v3/evaluation.json & independent 0.05m voxel ICP check).
+common_frame: vio03_reference
+reference_voxel_m: 0.02
+references:
+  - reference_id: vio03_ref
+    frame: vio03_reference
+    ply_path: data/accord-phone-rig/vio03/reference/map.ply
+    sha256: ca5e500da40cc14c0a2299fc0d5669f437be892722a32ae669be92bf6f5ba044
+    agents: [vio03_iphone]
+    T_common_ref:
+      - [1.0, 0.0, 0.0, 0.0]
+      - [0.0, 1.0, 0.0, 0.0]
+      - [0.0, 0.0, 1.0, 0.0]
+      - [0.0, 0.0, 0.0, 1.0]
+    transform_source: identity_common_frame
+    alignment_error_m: 0.0
+  - reference_id: vio04_ref
+    frame: vio04_reference
+    ply_path: data/accord-phone-rig/vio04/reference/map.ply
+    sha256: 33ffebf1639afa364adc835c9ff7038e9cdc4426f95533fc03f078b9c92caf7d
+    agents: [vio04_samsung]
+    T_common_ref:
+      - [0.9944365945807292, 0.10467017370074658, -0.011832755221860265, 2.852031338898488]
+      - [-0.10482011143493393, 0.994408143110826, -0.012852593265680896, 0.07379654852696747]
+      - [0.010421304978431025, 0.014021399799592615, 0.9998473867296985, -0.18009878102423116]
+      - [0.0, 0.0, 0.0, 1.0]
+    transform_source: lidar_icp_vio03_vio04
+    alignment_error_m: 0.077627
+    alignment_rmse_m: 0.097120

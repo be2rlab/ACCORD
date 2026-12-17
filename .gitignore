@@ -13,6 +13,7 @@ thirdparty/py310_rosbags
 /data
 /runs
 config/custom/
+config/multi_agent/*.local.yaml
 *.rrd
 
 # The project page (website/, scripts/build_site.py) stays local until the authors publish it.

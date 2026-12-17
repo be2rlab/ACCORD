@@ -1,0 +1,53 @@
+common_frame: ref_1
+reference_voxel_m: 0.04
+references:
+- reference_id: ref_a
+  frame: ref_1
+  ply_path: gt/euroc/SYNTH_A/mav0/pointcloud0/data.ply
+  sha256: 5480fb5a9741044d3c05aa6c7deb2b7f48a3617355da60ec35887a36833ca81d
+  agents:
+  - robot_01
+  T_common_ref:
+  - - 1.0
+    - 0.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 1.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 0.0
+    - 1.0
+    - 0.0
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+  transform_source: fixture_truth
+  alignment_error_m: 0.0
+- reference_id: ref_b
+  frame: ref_2
+  ply_path: gt/euroc/SYNTH_B/mav0/pointcloud0/data.ply
+  sha256: 6b39065e7ec843771a1189b0d843ee4a5c6cca5bdc2c2ebd28797264eba9351d
+  agents:
+  - robot_02
+  T_common_ref:
+  - - 0.9497531263931349
+    - 0.3070916462401647
+    - 0.0605286685461624
+    - -0.4560945176217394
+  - - -0.30859349732391045
+    - 0.9510415774488021
+    - 0.01702854583020637
+    - 0.5630184474993362
+  - - -0.05233595624294383
+    - -0.03485166815518732
+    - 0.9980211966240682
+    - -0.13224227300991884
+  - - 0.0
+    - 0.0
+    - 0.0
+    - 1.0
+  transform_source: fixture_truth
+  alignment_error_m: 0.0

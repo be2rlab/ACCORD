@@ -92,6 +92,8 @@ def verify_pair(feat_a, feat_b, matcher, cfg, depth_tolerance=None, bidirectiona
     ratio = float(np.median(z1[good] / transformed[:, 2]))
     if not np.isfinite(ratio) or ratio <= 0:
         return _reject('invalid_depth_ratio', matches=matches, inliers=len(good), inlier_ratio=inlier_ratio)
+    depth_log_spread = float(1.4826 * np.median(np.abs(np.log(z1[good] / transformed[:, 2]) - np.log(ratio))))
+    focal_px = float(0.5 * (K1[0, 0] + K1[1, 1]))
 
     current_from_old = np.eye(4)
     current_from_old[:3, :3], current_from_old[:3, 3] = rotation, trans.ravel()
@@ -139,8 +141,10 @@ def verify_pair(feat_a, feat_b, matcher, cfg, depth_tolerance=None, bidirectiona
         'inlier_ratio': inlier_ratio,
         'reprojection_rmse_px': reprojection_rmse_px,
         'depth_error_relative': depth_error,
+        'depth_log_spread': depth_log_spread,
         'depth_median_m': float(np.median(z1[good])),
         'baseline_m': float(np.linalg.norm(measurement[:3, 3])),
+        'focal_px': focal_px,
         'confidence': confidence,
         'points_a': xyz0[support],
         'points_b': xyz1[support],

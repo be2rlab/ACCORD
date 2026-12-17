@@ -1,0 +1,88 @@
+{
+  "schema": "accord.multi_agent",
+  "schema_version": 1,
+  "created_at_utc": "2026-12-16T19:52:28.132067+00:00",
+  "agent_id": "robot_02",
+  "run_id": "run_02",
+  "session_id": "synth",
+  "dataset": "euroc",
+  "sequence": "SYNTH_B",
+  "model": null,
+  "config_sha256": "00b88f1871a4fa2d26c4d50627ecc276b60464f78b9f46a986351994330958f8",
+  "coordinate_frame": "odom_robot_02",
+  "transform_convention": "T_parent_child maps child coordinates into parent coordinates",
+  "time_unit": "ns",
+  "length_unit": "m",
+  "handedness": "right",
+  "status": "completed",
+  "quality_counters": {
+    "poses": 15
+  },
+  "files": [
+    {
+      "path": "run.json",
+      "size": 288,
+      "sha256": "fbd7e8a18099b1c62e0a3b0c76c4e9c30b8f6c0571238d91385157d6531441ee"
+    },
+    {
+      "path": "events.jsonl",
+      "size": 16,
+      "sha256": "9b03417d468b2930c1fb9b2f646ba4de5cc63f1755c14a3b7c942b7ce55f7fda"
+    },
+    {
+      "path": "trajectory.tum",
+      "size": 1841,
+      "sha256": "0866ede3dfe57c90d1c1416d0d2dd895a01e1ea143306063f21538c8665ca4a0"
+    },
+    {
+      "path": "camera_trajectory.tum",
+      "size": 1841,
+      "sha256": "0866ede3dfe57c90d1c1416d0d2dd895a01e1ea143306063f21538c8665ca4a0"
+    },
+    {
+      "path": "map_trajectory.tum",
+      "size": 1841,
+      "sha256": "0866ede3dfe57c90d1c1416d0d2dd895a01e1ea143306063f21538c8665ca4a0"
+    },
+    {
+      "path": "map_trajectory_final.tum",
+      "size": 1841,
+      "sha256": "0866ede3dfe57c90d1c1416d0d2dd895a01e1ea143306063f21538c8665ca4a0"
+    },
+    {
+      "path": "map/map_index.json",
+      "size": 6726,
+      "sha256": "c14488d907864d15e61885c1d14e60e50359e7091655059328ef9d2a506f9223"
+    },
+    {
+      "path": "map/graph.json",
+      "size": 9045,
+      "sha256": "8cad83a0cd21f6a02a586a680661a4757108d582cdf5a45f9517e3a14b973cca"
+    },
+    {
+      "path": "map/submaps/000000.npz",
+      "size": 245067,
+      "sha256": "973d450b54e9dae19ade39d33a71049583011605df2a55a2ee3c00e31d144ebe"
+    },
+    {
+      "path": "map/submaps/000001.npz",
+      "size": 243209,
+      "sha256": "56974beebddc5aba9684c4d65e4057f7d6543c9490d848b7844386216e8961d3"
+    },
+    {
+      "path": "map/submaps/000002.npz",
+      "size": 246651,
+      "sha256": "bba33086222cf0cef2662cd008c893f144768fd2bfcea1d854ea6dd85786b3e6"
+    },
+    {
+      "path": "map/submaps/000003.npz",
+      "size": 247048,
+      "sha256": "1304f4ec42509f1b43cf13c1ce4c6abb3030b08390be5c985a1457c831359ba5"
+    },
+    {
+      "path": "map/submaps/000004.npz",
+      "size": 188749,
+      "sha256": "4ea95eb1a99f8b904fb189ca0e393cad4b3b096cb9e74cffd53a4aaf9798b6c8"
+    }
+  ]
+}

@@ -22,9 +22,28 @@ def main(argv=None):
     p.add_argument('--no-legacy', action='store_true', help='require manifest.json on every agent run')
     p.add_argument('--max-depth-m', type=float, default=None, help='optional max depth threshold for fused surface points')
     p.add_argument('--gravity-prior-deg', type=float, default=2.0, help='gravity alignment prior sigma in degrees (dof=7)')
+    p.add_argument('--pcm-mode', default='drift', choices=('off', 'fixed', 'drift', 'uncertainty'), help='PCM consistency mode')
+    p.add_argument('--agent-transform-mode', default='submap_sim3', choices=('submap_sim3', 'rigid_se3', 'rigid_sim3'))
+    p.add_argument('--revisit-scope', default='all', choices=('all', 'intra_agent'), help='revisit depth pair scope')
+    p.add_argument('--no-stage2', action='store_true', help='disable pose-guided Stage-2 refinement')
+    p.add_argument('--no-pruning', action='store_true', help='disable post-solve outlier edge pruning')
+    p.add_argument('--unweighted', action='store_true', help='disable weighted voxel fusion')
+    p.add_argument('--joint-refinement', action='store_true', help='enable P3 joint pose and depth optimization')
+    p.add_argument('--joint-lock-poses', action='store_true', help='lock poses in joint refinement (J0 control)')
+    p.add_argument('--seed', type=int, default=None, help='random seed for reproducibility')
     a = p.parse_args(argv)
 
-    cfg = {'gravity_prior_deg': a.gravity_prior_deg}
+    cfg = {
+        'gravity_prior_deg': a.gravity_prior_deg,
+        'pcm_mode': a.pcm_mode,
+        'agent_transform_mode': a.agent_transform_mode,
+        'revisit_scope': a.revisit_scope,
+        'enable_pose_guided_stage2': not a.no_stage2,
+        'enable_post_solve_pruning': not a.no_pruning,
+        'fuse_weighted': not a.unweighted,
+        'joint_refinement': a.joint_refinement,
+        'joint_lock_poses': a.joint_lock_poses,
+    }
     if a.max_depth_m is not None:
         cfg['fuse_depth_max_m'] = float(a.max_depth_m)
 
@@ -40,6 +59,7 @@ def main(argv=None):
             allow_legacy=not a.no_legacy,
             strict=True,
             cfg=cfg,
+            seed=a.seed,
         )
     except QualityGateError as exc:
         print(f'Fusion quality gate failed: {exc}', file=sys.stderr)

@@ -1,0 +1,16 @@
+{
+  "state": "completed",
+  "dataset": "euroc",
+  "sequence": "SYNTH_A",
+  "interval_start": 1.0,
+  "poses": 15,
+  "config": {
+    "mapping": {
+      "voxel_m": 0.04,
+      "pixel_step": 4,
+      "depth_min_m": 0.15,
+      "depth_max_m": 20.0,
+      "depth_conf_quantile": 0.2
+    }
+  }
+}
